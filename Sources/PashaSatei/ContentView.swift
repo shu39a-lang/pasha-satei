@@ -6,6 +6,7 @@ import MapKit
 import CoreLocation
 import UniformTypeIdentifiers
 @preconcurrency import Vision
+import OSLog
 
 enum AppRoute: Hashable {
     case buyerNew
@@ -1197,18 +1198,40 @@ enum BuyerProductFilter {
             .map(String.init).joined()
     }
 
+    private static func folded(_ value: String) -> String {
+        value.folding(options: [.widthInsensitive, .caseInsensitive], locale: Locale(identifier: "ja_JP")).lowercased()
+    }
+
+    private static let excludedWords = ["ケース", "カバー", "フィルム", "保護シート", "ガラス", "充電器", "充電ケーブル", "バッテリー", "空箱", "箱のみ", "本体なし", "付属品のみ", "部品取り", "ジャンク", "故障", "訳あり", "破損", "画面割れ", "スタンド", "ホルダー", "ダミー", "互換", "用アクセサリー", "for ipad", "for iphone", "セット販売", "まとめ売り"]
+
+    /// True when the title/condition looks like an accessory, junk or bundle listing.
+    static func isAccessoryOrJunk(_ item: YahooPriceItem) -> Bool {
+        let title = folded(item.name)
+        let state = folded(item.condition ?? "")
+        return excludedWords.contains(where: { title.contains($0) || state.contains($0) })
+    }
+
+    /// Used for market-price statistics on the selling side: no accessory/junk
+    /// listing, and the title must match the searched product name/model.
+    static func isLikelyMainUnit(_ item: YahooPriceItem, query: String) -> Bool {
+        guard item.price > 0, !isAccessoryOrJunk(item) else { return false }
+        return titleMatches(folded(item.name), queryText: folded(query))
+    }
+
     static func isMatching(_ item: YahooPriceItem, query: String, condition: BuyerCondition) -> Bool {
-        let title = item.name.folding(options: [.widthInsensitive, .caseInsensitive], locale: Locale(identifier: "ja_JP")).lowercased()
-        let state = (item.condition ?? "").folding(options: [.widthInsensitive, .caseInsensitive], locale: Locale(identifier: "ja_JP")).lowercased()
-        let queryText = query.folding(options: [.widthInsensitive, .caseInsensitive], locale: Locale(identifier: "ja_JP")).lowercased()
-        let excluded = ["ケース", "カバー", "フィルム", "保護シート", "ガラス", "充電器", "充電ケーブル", "バッテリー", "空箱", "箱のみ", "本体なし", "付属品のみ", "部品取り", "ジャンク", "故障", "訳あり", "破損", "画面割れ", "スタンド", "ホルダー", "ダミー", "互換", "用アクセサリー", "for ipad", "for iphone", "セット販売", "まとめ売り"]
-        guard !excluded.contains(where: { title.contains($0) || state.contains($0) }) else { return false }
+        let title = folded(item.name)
+        let state = folded(item.condition ?? "")
+        let queryText = folded(query)
+        guard !isAccessoryOrJunk(item) else { return false }
         if condition == .new {
             guard !["中古", "used", "開封済", "整備済", "再生品", "リファービッシュ"].contains(where: { title.contains($0) || state.contains($0) }) else { return false }
         } else {
             guard !["新品未使用", "新品・未使用", "未開封", "brand new"].contains(where: { state.contains($0) }) else { return false }
         }
+        return titleMatches(title, queryText: queryText)
+    }
 
+    private static func titleMatches(_ title: String, queryText: String) -> Bool {
         let compactTitle = normalized(title)
         let compactQuery = normalized(queryText)
         // Distinct model codes and storage capacity must match exactly when supplied.
@@ -1225,6 +1248,172 @@ enum BuyerProductFilter {
             .map { normalized(String($0)) }.filter { $0.count >= 3 && !$0.allSatisfy(\.isNumber) }
         guard !words.isEmpty || !compactQuery.isEmpty else { return false }
         return words.isEmpty ? compactTitle.contains(compactQuery) : words.contains { compactTitle.contains($0) }
+    }
+}
+
+/// Shared market-price search for the selling-side comparison screen.
+///
+/// - All candidate queries for one marketplace run in parallel.
+/// - Each result is cleaned (accessory/junk/non-matching titles and extreme
+///   low prices removed) and its statistics are recalculated from what remains.
+/// - The adopted result follows query priority (brand+model first), not the
+///   largest hit count, so broad queries full of cases/accessories do not win.
+enum MarketPriceSearch {
+    struct Outcome: Sendable {
+        let response: YahooPriceResponse?
+        let errorMessage: String?
+    }
+
+    /// A query is adopted when at least this many listings survive cleaning.
+    private static let minimumListings = 3
+    /// Listings cheaper than this share of the median are treated as non-body items.
+    private static let lowPriceRatio = 0.3
+
+    private static let logger = Logger(
+        subsystem: "com.shu39a.pashasatei",
+        category: "PriceSearch"
+    )
+
+    static func search(
+        source: String,
+        queries: [String],
+        fetch: @escaping @Sendable (String) async -> YahooPriceResponse?
+    ) async -> Outcome {
+        guard !queries.isEmpty else {
+            return Outcome(response: nil, errorMessage: nil)
+        }
+
+        let started = Date()
+        var responses = await fetchAll(source: source, queries: queries, fetch: fetch)
+
+        // Every request failed (often a cold Cloud Run start): retry the top query once.
+        // A successful "0 items" answer is a real answer and is not retried.
+        if !responses.contains(where: { $0?.ok == true }),
+           !Task.isCancelled {
+            try? await Task.sleep(nanoseconds: 500_000_000)
+            let retryStarted = Date()
+            responses[0] = await fetch(queries[0])
+            logRequest(source: source, index: 0, started: retryStarted, response: responses[0], retry: true)
+        }
+
+        var cleaned: [(index: Int, response: YahooPriceResponse)] = []
+        for (index, response) in responses.enumerated() {
+            guard let response, response.ok else { continue }
+            cleaned.append((index, refined(response, query: queries[index])))
+        }
+
+        let adopted =
+            cleaned.first { $0.response.count >= minimumListings }
+            ?? cleaned.max { lhs, rhs in
+                // Most listings wins; on a tie keep the higher-priority query.
+                lhs.response.count == rhs.response.count
+                    ? lhs.index > rhs.index
+                    : lhs.response.count < rhs.response.count
+            }
+
+        let totalMs = Int(Date().timeIntervalSince(started) * 1000)
+        logger.info("\(source, privacy: .public) adopted=q\(adopted?.index ?? -1) count=\(adopted?.response.count ?? 0) total=\(totalMs)ms")
+
+        if let adopted {
+            return Outcome(response: adopted.response, errorMessage: nil)
+        }
+
+        let serverError = responses
+            .compactMap { $0?.error?.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .first { !$0.isEmpty }
+        return Outcome(response: nil, errorMessage: serverError)
+    }
+
+    private static func fetchAll(
+        source: String,
+        queries: [String],
+        fetch: @escaping @Sendable (String) async -> YahooPriceResponse?
+    ) async -> [YahooPriceResponse?] {
+        await withTaskGroup(of: (Int, YahooPriceResponse?).self) { group in
+            for (index, query) in queries.enumerated() {
+                group.addTask {
+                    let started = Date()
+                    let response = await fetch(query)
+                    logRequest(source: source, index: index, started: started, response: response, retry: false)
+                    return (index, response)
+                }
+            }
+
+            var results = [YahooPriceResponse?](repeating: nil, count: queries.count)
+            for await (index, response) in group {
+                results[index] = response
+            }
+            return results
+        }
+    }
+
+    private static func logRequest(
+        source: String,
+        index: Int,
+        started: Date,
+        response: YahooPriceResponse?,
+        retry: Bool
+    ) {
+        let ms = Int(Date().timeIntervalSince(started) * 1000)
+        let status: String
+        if let response {
+            status = response.ok ? "ok" : "ng"
+        } else {
+            status = "failed"
+        }
+        logger.info("\(source, privacy: .public) q\(index)\(retry ? " retry" : "", privacy: .public) \(ms)ms \(status, privacy: .public) count=\(response?.count ?? 0) items=\(response?.items.count ?? 0)")
+    }
+
+    /// Removes non-body listings and recalculates count/min/median/max.
+    static func refined(_ response: YahooPriceResponse, query: String) -> YahooPriceResponse {
+        // The server sent statistics without listings, so there is nothing to check.
+        guard !response.items.isEmpty else {
+            return response
+        }
+
+        let strict = response.items.filter {
+            BuyerProductFilter.isLikelyMainUnit($0, query: query)
+        }
+
+        // Titles can be written differently from the query (e.g. katakana vs.
+        // English), so when nothing matches by name, fall back to removing only
+        // accessory/junk listings and let the low-price check do the rest.
+        let matched = strict.isEmpty
+            ? response.items.filter {
+                $0.price > 0 && !BuyerProductFilter.isAccessoryOrJunk($0)
+            }
+            : strict
+
+        let kept: [YahooPriceItem]
+        if matched.isEmpty {
+            kept = []
+        } else {
+            let floorPrice = Int(Double(median(matched.map(\.price))) * lowPriceRatio)
+            kept = matched.filter { $0.price >= floorPrice }
+        }
+
+        let prices = kept.map(\.price).sorted()
+        return YahooPriceResponse(
+            ok: true,
+            source: response.source,
+            query: response.query,
+            count: kept.count,
+            minPrice: prices.first ?? 0,
+            medianPrice: median(prices),
+            maxPrice: prices.last ?? 0,
+            items: kept,
+            error: nil
+        )
+    }
+
+    static func median(_ values: [Int]) -> Int {
+        guard !values.isEmpty else { return 0 }
+        let sorted = values.sorted()
+        let middle = sorted.count / 2
+        if sorted.count % 2 == 1 {
+            return sorted[middle]
+        }
+        return Int((Double(sorted[middle - 1] + sorted[middle]) / 2).rounded())
     }
 }
 
@@ -3055,6 +3244,11 @@ struct CompareView: View {
                         .foregroundStyle(Color(red: 226 / 255, green: 237 / 255, blue: 249 / 255))
                         .frame(maxWidth: .infinity, alignment: .leading)
 
+                    Text("ケース・付属品・ジャンク、商品名が合わない出品、極端に安い出品を除いて計算しています")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+
                     UsedPriceCard(
                         title: "メルカリ 現在出品中相場",
                         countLabel: "現在出品中",
@@ -3170,19 +3364,18 @@ struct CompareView: View {
         .onChange(of: salePrices) { _ in persistPriceFields() }
         .onChange(of: shippingCosts) { _ in persistPriceFields() }
         .task(id: productName) {
-            // First load after a build/cold start can be slower.
-            // Load the two fast marketplaces first, then Rakuma.
-            // This prevents the heavier Rakuma request from competing with
-            // Mercari/Yahoo on the very first comparison screen.
+            // Start all three marketplaces together. Each card updates as soon
+            // as its own result arrives, so a slow Rakuma response no longer
+            // delays Mercari/Yahoo and is no longer delayed by them.
             async let mercariTask: Void = loadMercariPrice()
             async let yahooTask: Void = loadYahooPrice()
+            async let rakumaTask: Void = loadRakumaPrice()
 
             _ = await (
                 mercariTask,
-                yahooTask
+                yahooTask,
+                rakumaTask
             )
-
-            await loadRakumaPrice()
         }
     }
 
@@ -3345,245 +3538,87 @@ struct CompareView: View {
 
     @MainActor
     private func loadMercariPrice() async {
-        let candidates =
-            stableSearchCandidates
+        let queries = stableSearchCandidates
 
-        guard !candidates.isEmpty else {
+        guard !queries.isEmpty else {
             return
         }
 
         isLoadingMercari = true
         mercariError = ""
 
-        var bestResult: YahooPriceResponse?
-
-        for query in candidates {
-            let result =
-                await MercariPriceAPI.fetch(
-                    productName: query
-                )
-
-            if let result,
-               result.ok {
-                if bestResult == nil
-                    || result.count > (bestResult?.count ?? 0) {
-                    bestResult = result
-                }
-
-                // Enough body listings were found. Avoid unnecessary extra calls.
-                if result.count >= 8 {
-                    break
-                }
-            }
+        let outcome = await MarketPriceSearch.search(
+            source: "mercari",
+            queries: queries
+        ) { query in
+            await MercariPriceAPI.fetch(productName: query)
         }
 
-        // A first request can hit a freshly started Cloud Run instance.
-        // Retry once automatically instead of making the user go back and
-        // select another candidate to warm the service.
-        if bestResult == nil || (bestResult?.count ?? 0) == 0 {
-            try? await Task.sleep(
-                nanoseconds: 800_000_000
-            )
-
-            if let retryQuery = candidates.first {
-                let retry =
-                    await MercariPriceAPI.fetch(
-                        productName: retryQuery
-                    )
-
-                if let retry,
-                   retry.ok,
-                   retry.count > (bestResult?.count ?? 0) {
-                    bestResult = retry
-                }
-            }
-        }
-
-        mercariPrice = bestResult
-
-        if let bestResult,
-           bestResult.ok {
-            mercariError = ""
-        } else {
-            mercariError =
-                bestResult?.error?
-                    .trimmingCharacters(
-                        in: .whitespacesAndNewlines
-                    )
-                ?? "メルカリの現在出品価格を取得できませんでした。"
-        }
-
+        mercariPrice = outcome.response
+        mercariError =
+            outcome.response?.ok == true
+            ? ""
+            : (outcome.errorMessage
+                ?? "メルカリの現在出品価格を取得できませんでした。")
         isLoadingMercari = false
     }
 
     @MainActor
     private func loadYahooPrice() async {
-        let candidates =
-            stableSearchCandidates
+        let candidates = stableSearchCandidates
+        let code = barcode.trimmingCharacters(in: .whitespacesAndNewlines)
 
-        guard !candidates.isEmpty
-                || !barcode
-                    .trimmingCharacters(
-                        in: .whitespacesAndNewlines
-                    )
-                    .isEmpty else {
+        guard !candidates.isEmpty || !code.isEmpty else {
             return
         }
 
         isLoadingYahoo = true
         yahooError = ""
 
-        // Yahoo can use JAN/EAN, so keep it on every attempt.
-        let queries =
-            candidates.isEmpty
-            ? [productName]
-            : candidates
+        // Yahoo can use JAN/EAN, so keep it on every query.
+        let queries = candidates.isEmpty ? [productName] : candidates
 
-        var bestResult: YahooPriceResponse?
-
-        for query in queries {
-            let result =
-                await YahooPriceAPI.fetch(
-                    productName: query,
-                    barcode: barcode
-                )
-
-            if let result,
-               result.ok {
-                if bestResult == nil
-                    || result.count > (bestResult?.count ?? 0) {
-                    bestResult = result
-                }
-
-                if result.count >= 8 {
-                    break
-                }
-            }
+        let outcome = await MarketPriceSearch.search(
+            source: "yahoo",
+            queries: queries
+        ) { query in
+            await YahooPriceAPI.fetch(productName: query, barcode: code)
         }
 
-        if bestResult == nil || (bestResult?.count ?? 0) == 0 {
-            try? await Task.sleep(
-                nanoseconds: 800_000_000
-            )
-
-            let retryQuery =
-                queries.first
-                ?? productName
-
-            let retry =
-                await YahooPriceAPI.fetch(
-                    productName: retryQuery,
-                    barcode: barcode
-                )
-
-            if let retry,
-               retry.ok,
-               retry.count > (bestResult?.count ?? 0) {
-                bestResult = retry
-            }
-        }
-
-        yahooPrice = bestResult
-
-        if let bestResult,
-           bestResult.ok {
-            yahooError = ""
-        } else {
-            yahooError =
-                bestResult?.error?
-                    .trimmingCharacters(
-                        in: .whitespacesAndNewlines
-                    )
-                ?? "Yahoo!中古価格を取得できませんでした。"
-        }
-
+        yahooPrice = outcome.response
+        yahooError =
+            outcome.response?.ok == true
+            ? ""
+            : (outcome.errorMessage
+                ?? "Yahoo!中古価格を取得できませんでした。")
         isLoadingYahoo = false
     }
 
     @MainActor
     private func loadRakumaPrice() async {
-        let candidates =
-            Array(
-                stableSearchCandidates
-                    .prefix(3)
-            )
+        // Rakuma is the heaviest source, so keep the same 3-query limit as before.
+        let queries = Array(stableSearchCandidates.prefix(3))
 
-        guard !candidates.isEmpty else {
+        guard !queries.isEmpty else {
             return
         }
 
         isLoadingRakuma = true
         rakumaError = ""
 
-        // Rakuma is slower than the other services, so search the stable
-        // candidate names in parallel and keep the result with the most hits.
-        let results =
-            await withTaskGroup(
-                of: YahooPriceResponse?.self
-            ) { group in
-                for query in candidates {
-                    group.addTask {
-                        await RakumaPriceAPI.fetch(
-                            productName: query
-                        )
-                    }
-                }
-
-                var collected:
-                    [YahooPriceResponse] = []
-
-                for await result in group {
-                    if let result,
-                       result.ok {
-                        collected.append(result)
-                    }
-                }
-
-                return collected
-            }
-
-        var bestResult =
-            results.max {
-                $0.count < $1.count
-            }
-
-        // One automatic retry only when all parallel searches returned zero.
-        if bestResult == nil
-            || (bestResult?.count ?? 0) == 0 {
-
-            try? await Task.sleep(
-                nanoseconds: 500_000_000
-            )
-
-            if let retryQuery =
-                candidates.first {
-
-                let retry =
-                    await RakumaPriceAPI.fetch(
-                        productName: retryQuery
-                    )
-
-                if let retry,
-                   retry.ok {
-                    bestResult = retry
-                }
-            }
+        let outcome = await MarketPriceSearch.search(
+            source: "rakuma",
+            queries: queries
+        ) { query in
+            await RakumaPriceAPI.fetch(productName: query)
         }
 
-        rakumaPrice = bestResult
-
-        if let bestResult,
-           bestResult.ok {
-            rakumaError = ""
-        } else {
-            rakumaError =
-                bestResult?.error?
-                    .trimmingCharacters(
-                        in: .whitespacesAndNewlines
-                    )
-                ?? "楽天ラクマの現在出品価格を取得できませんでした。"
-        }
-
+        rakumaPrice = outcome.response
+        rakumaError =
+            outcome.response?.ok == true
+            ? ""
+            : (outcome.errorMessage
+                ?? "楽天ラクマの現在出品価格を取得できませんでした。")
         isLoadingRakuma = false
     }
 
