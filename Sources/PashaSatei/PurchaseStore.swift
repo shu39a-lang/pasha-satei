@@ -140,7 +140,11 @@ final class PurchaseStore: ObservableObject {
         use {
             self.syncJudgeDay()
             if self.hasJudgeLimit && self.judgesLeft == 0 {
-                self.showJudgeLimit = true
+                // カメラや写真を選ぶ画面が閉じきってから案内を出す
+                Task {
+                    try? await Task.sleep(nanoseconds: 700_000_000)
+                    self.showJudgeLimit = true
+                }
             } else {
                 action()
             }
