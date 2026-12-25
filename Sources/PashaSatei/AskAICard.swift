@@ -156,7 +156,9 @@ struct AskAICard: View {
         } else if AIQuestion.isQuestion(text) {
             show("貼り付けたのは質問文でした。AIの答えをコピーしてから、もう一度押してください。", error: true)
         } else {
-            show("答えを読み取れませんでした。AIの答えを最初から最後まで全部コピーして、もう一度押してください。", error: true)
+            let head = text.trimmingCharacters(in: .whitespacesAndNewlines)
+                .replacingOccurrences(of: "\n", with: " ").prefix(80)
+            show("答えを読み取れませんでした。AIの答えを全部コピーして、もう一度押してください。\n\n貼り付けられた文：\(head.isEmpty ? "(空です)" : String(head))", error: true)
         }
     }
 

@@ -62,7 +62,7 @@ enum AIQuestion {
         ・分からない項目は「不明」と書いてください。値段を想像で作らないでください。
 
         【答え方】
-        次の形のまま、説明を付けずに、全部の行を書いてください。
+        次の形のまま、説明を付けずに、全部の行をコードブロック(コピーのボタンが付く枠)の中に書いてください。表にはしないでください。
 
         \(marker)
         商品名:
@@ -91,22 +91,28 @@ enum AIQuestion {
         var answer = AIAnswer()
         var candidates: [String] = []
 
-        for line in raw.components(separatedBy: .newlines) {
-            guard let (key, value) = field(line), !value.isEmpty else { continue }
+        for (key, text) in fields(raw) {
+            // 値段のほかは、最初の1行だけを使う
+            let value = firstLine(text)
+            if ["メルカリ", "Yahoo", "ラクマ"].contains(key) {
+                guard let b = band(text) else { continue }
+                switch key {
+                case "メルカリ": answer.prices.mercari = b
+                case "Yahoo": answer.prices.yahoo = b
+                default: answer.prices.rakuma = b
+                }
+                continue
+            }
+            guard !value.isEmpty else { continue }
             switch key {
-            case "商品名", "商品": answer.name = value
-            case "ブランド", "メーカー": answer.brand = value
+            case "商品名": answer.name = value
+            case "ブランド": answer.brand = value
             case "型番": answer.modelNumber = value
-            case "種類", "カテゴリ": answer.category = value
+            case "種類": answer.category = value
             case "確かさ": if let n = numbers(value).first { answer.confidence = min(max(n, 0), 100) }
-            case "メルカリ": if let b = band(value) { answer.prices.mercari = b }
-            case "yahoo!フリマ", "yahooフリマ", "ヤフーフリマ", "paypayフリマ":
-                if let b = band(value) { answer.prices.yahoo = b }
-            case "楽天ラクマ", "ラクマ": if let b = band(value) { answer.prices.rakuma = b }
-            case "新品の値段", "新品": if let n = numbers(value).first(where: { $0 >= 10 }) { answer.prices.new = n }
-            case "理由", "根拠": answer.evidence = [value]
-            case let k where k.hasPrefix("ほかの候補") || k.hasPrefix("他の候補"): candidates.append(value)
-            default: break
+            case "新品": if let n = numbers(value).first(where: { $0 >= 10 }) { answer.prices.new = n }
+            case "理由": answer.evidence = [value]
+            default: candidates.append(value)
             }
         }
         answer.candidates = candidates.reduce(into: []) { list, c in
@@ -116,19 +122,61 @@ enum AIQuestion {
         return answer
     }
 
-    /// 1行を「項目: 値」に分ける。太字や箇条書きの記号、全角の数字があっても読めるようにする
-    private static func field(_ line: String) -> (String, String)? {
-        var s = line.folding(options: .widthInsensitive, locale: Locale(identifier: "ja_JP"))
-        s = s.replacingOccurrences(of: #"【\d+[^】]*】|\[\d+\]|\]\([^)]*\)|[*`\[]"#, with: "", options: .regularExpression)
-        s = s.replacingOccurrences(of: #"^[\s・\-#>|•]+"#, with: "", options: .regularExpression)
-        let parts = s.split(separator: ":", maxSplits: 1, omittingEmptySubsequences: false)
-        guard parts.count == 2 else { return nil }
-        let key = parts[0].trimmingCharacters(in: .whitespaces).lowercased()
-        let value = parts[1].trimmingCharacters(in: CharacterSet(charactersIn: "| \t　"))
-        let empty = ["不明", "なし", "無し", "わからない", "分からない", "-", "ー"]
+    /// 読み取る項目と、AIが書きそうな言いかえ
+    private static let keys: [(name: String, pattern: String)] = [
+        ("商品名", "商品名|製品名|商品"),
+        ("ブランド", "ブランド名?|メーカー名?"),
+        ("型番", "型番|型式|モデル番号"),
+        ("種類", "種類|カテゴリー?"),
+        ("確かさ", "確かさ|確信度|確度"),
+        ("メルカリ", "メルカリ"),
+        ("Yahoo", #"(?:Yahoo\s*!?|ヤフー|PayPay)\s*フリマ"#),
+        ("ラクマ", #"(?:楽天\s*)?ラクマ"#),
+        ("新品", "新品の値段|新品の?価格|新品"),
+        ("理由", "理由|根拠"),
+        ("候補", #"(?:ほか|他|その他)の候補\s*\d*"#)
+    ]
+
+    /// 文の中から「項目: 値」を全部さがす。値は次の項目の手前まで。
+    /// 太字・箇条書き・表・1行につながった文・値が次の行にある文でも読めるようにする
+    private static func fields(_ raw: String) -> [(String, String)] {
+        var s = raw
+        // 質問文も一緒に貼られたときは、答えの見本より前を読まない
+        if let r = s.range(of: "【答え方】") { s = String(s[r.upperBound...]) }
+        s = s.folding(options: .widthInsensitive, locale: Locale(identifier: "ja_JP"))
+            .replacingOccurrences(of: "\r\n", with: "\n")
+            .replacingOccurrences(of: "\r", with: "\n")
+            .replacingOccurrences(of: "\u{2028}", with: "\n")
+        for (pattern, to) in [
+            (#"(?i)<br\s*/?>|</(?:p|li|tr|div|h\d)>"#, "\n"), (#"</t[dh]>"#, "|"), (#"</?[a-zA-Z][^>\n]*>"#, ""),
+            (#"\[([^\]\n]*)\]\([^)\n]*\)"#, "$1"), (#"【\d+[^】]*】|\[\d+\]"#, ""), (#"[*`"“”]|__"#, "")
+        ] {
+            s = s.replacingOccurrences(of: pattern, with: to, options: .regularExpression)
+        }
+
+        let names = keys.map { "(\($0.pattern))" }.joined(separator: "|")
+        let note = #"[ \t]*(?:\([^)\n]*\))?[ \t]*"#
+        // 「項目:」はどこにあっても読む。記号がなく行が終わるときは、行の初めにあるものだけ読む
+        let pattern = "(?:\(names))\(note)[:=|\\t]|^[^\\p{L}\\p{N}\\n]*(?:\\d+[.)][ \\t]*)?(?:\(names))\(note)$"
+        guard let regex = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive, .anchorsMatchLines]) else { return [] }
+        let matches = regex.matches(in: s, range: NSRange(s.startIndex..., in: s))
+        return matches.enumerated().compactMap { index, m in
+            guard let whole = Range(m.range, in: s),
+                  let group = (1..<m.numberOfRanges).first(where: { m.range(at: $0).location != NSNotFound }) else { return nil }
+            let end = index + 1 < matches.count ? Range(matches[index + 1].range, in: s)?.lowerBound ?? s.endIndex : s.endIndex
+            return (keys[(group - 1) % keys.count].name, String(s[whole.upperBound..<end]))
+        }
+    }
+
+    private static func firstLine(_ text: String) -> String {
+        let junk = CharacterSet(charactersIn: "|:=-・•#>,、{} \t\u{3000}")
+        let value = text.components(separatedBy: .newlines)
+            .map { $0.trimmingCharacters(in: junk) }
+            .first { !$0.isEmpty } ?? ""
+        let empty = ["不明", "なし", "無し", "わからない", "分からない", "ー"]
         // 質問文の見本の行は読まない
-        if empty.contains(value) || value.hasPrefix("(0から100") || value.hasPrefix("(写真のどこ") { return (key, "") }
-        return (key, value)
+        if empty.contains(value) || value.hasPrefix("(0から100") || value.hasPrefix("(写真のどこ") { return "" }
+        return value
     }
 
     /// 文字の中の数字を順に取り出す(3,000 / 1.2万 も読む)
@@ -144,8 +192,8 @@ enum AIQuestion {
 
     /// 「安め=3000 ふつう=4500 高め=6000」を読む
     static func band(_ s: String) -> PriceBand? {
-        let labels = ["安め", "ふつう", "高め"]
-        let marks = labels.map { s.range(of: $0) }
+        let labels = ["安め|安い|最安値?|下限", "ふつう|普通|中央値?|平均|相場|中間", "高め|高い|最高値?|上限"]
+        let marks = labels.map { s.range(of: $0, options: .regularExpression) }
         var found: [Int?]
         if marks.contains(where: { $0 != nil }) {
             found = marks.map { mark in
@@ -155,7 +203,7 @@ enum AIQuestion {
                 return numbers(String(s[mark.upperBound..<end])).first { $0 >= 10 }
             }
         } else {
-            let n = numbers(s).filter { $0 >= 10 }
+            let n = numbers(firstLine(s)).filter { $0 >= 10 }
             switch n.count {
             case 0: return nil
             case 1: found = [nil, n[0], nil]

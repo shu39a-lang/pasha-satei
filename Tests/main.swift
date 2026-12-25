@@ -53,6 +53,41 @@ for hasPhoto in [true, false] {
     check(AIQuestion.parse(q) == nil && AIQuestion.isQuestion(q), "質問文は答えと間違えない(写真\(hasPhoto))")
     check(AIQuestion.parse(q + "\n" + plain)?.name == a?.name, "質問文と答えをまとめて貼っても読める(写真\(hasPhoto))")
 }
+let table = """
+| 項目 | 内容 |
+|---|---|
+| 商品名 | Apple iPhone 4S |
+| 型番 | A1387 |
+
+| サイト | 安め | ふつう | 高め |
+|---|---|---|---|
+| メルカリ | 2,000円 | 3,000円 | 5,000円 |
+| Yahoo!フリマ | 1,800円 | 2,800円 | 4,500円 |
+"""
+let c = AIQuestion.parse(table)
+check(c?.name == "Apple iPhone 4S" && c?.modelNumber == "A1387", "表の商品名")
+check(c?.prices.mercari == PriceBand(low: 2000, mid: 3000, high: 5000), "表の値段")
+
+let d = AIQuestion.parse(plain.replacingOccurrences(of: "\n", with: " "))
+check(d?.name == a?.name && d?.prices == a?.prices, "1行につながった答え")
+
+let e = AIQuestion.parse("""
+## 商品名
+Apple iPhone 4S
+
+### メルカリ
+- 安め: 2,000円
+- 普通: 3,000円
+- 高め: 5,000円
+
+1. 新品の値段
+不明
+""")
+check(e?.name == "Apple iPhone 4S", "値が次の行にある商品名")
+check(e?.prices.mercari == PriceBand(low: 2000, mid: 3000, high: 5000), "値段が3行に分かれている")
+check(e?.prices.new == nil, "次の行の不明")
+check(AIQuestion.parse("<p>商品名: iPad</p><p>メルカリ: 安め=1000 ふつう=2000 高め=3000</p>")?.name == "iPad", "HTML")
+check(AIQuestion.parse(plain.replacingOccurrences(of: "\n", with: "\r\n"))?.prices == a?.prices, "改行の種類違い")
 check(AIQuestion.parse("こんにちは") == nil, "関係ない文は読まない")
 check(AIQuestion.parse("") == nil, "空")
 exit(failed == 0 ? 0 : 1)
