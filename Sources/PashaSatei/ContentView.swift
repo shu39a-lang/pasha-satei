@@ -195,6 +195,7 @@ struct ContentView: View {
     @State private var ocrText = ""
     @State private var answer: AIAnswer?
     @State private var isRecognizing = false
+    @State private var autoSend = false
     @State private var hasPreviousSearchResult = false
     @State private var draftID = UUID().uuidString
 
@@ -240,6 +241,8 @@ struct ContentView: View {
                         isRecognizing: $isRecognizing,
                         answer: $answer,
                         ocrText: ocrText,
+                        draftID: draftID,
+                        autoSend: $autoSend,
                         onAnswer: apply,
                         onCompare: {
                             let selectedName =
@@ -278,8 +281,7 @@ struct ContentView: View {
                         barcode: selectedBarcode,
                         brand: selectedBrand,
                         modelNumber: selectedModelNumber,
-                        draftID: selectedDraftID,
-                        answer: answer
+                        draftID: selectedDraftID
                     )
                     .id(selectedDraftID)
                 }
@@ -377,6 +379,7 @@ struct ContentView: View {
         detectedBarcode = local.barcode
         ocrText = local.text
         saveDraft()
+        autoSend = true
         isRecognizing = false
     }
 
@@ -1419,7 +1422,7 @@ struct UsageGuideView: View {
                             number: "3",
                             title: "写真をAIに送る",
                             text:
-                                "「写真と質問をAIに送る」を押し、出てきた一覧からAIアプリを選んで、そのまま送信します。写真の下に質問文が付いているので、文字を入れる必要はありません。一覧にAIアプリがないときは「うまく送れないとき」を開いてください。"
+                                "写真を撮ると、送り先の一覧が自動で出ます。AIアプリを選んで、そのまま送信します。写真の下に質問文が付いているので、文字を入れる必要はありません。一覧にAIアプリがないときは「うまく送れないとき」を開いてください。"
                         )
 
                         GuideSection(
@@ -1433,14 +1436,14 @@ struct UsageGuideView: View {
                             number: "5",
                             title: "どこで売ると得かを比べる",
                             text:
-                                "「どこで売ると得か比べる」を押すと、メルカリ・Yahoo!フリマ・楽天ラクマの手取り(売値から手数料と送料を引いた金額)を比べられます。AIの答えは間違っていることもあるので、下の「実際の値段を見る」ボタンで確かめてください。"
+                                "答えを貼り付けると、すぐ下に、メルカリ・Yahoo!フリマ・楽天ラクマの手取り(売値から手数料と送料を引いた金額)と、一番得な売り先が出ます。AIの答えは間違っていることもあるので、下の「実際の値段を見る」ボタンで確かめてください。"
                         )
 
                         GuideSection(
                             number: "6",
                             title: "写真と文章を整えて出品",
                             text:
-                                "同じ画面の下で、出品用の写真と文章を用意できます。文章、価格、追加の写真は、このiPhoneに自動で保存されます。"
+                                "「出品の準備・近くの買取店」を押すと、出品用の写真と文章を用意できます。文章、価格、追加の写真は、このiPhoneに自動で保存されます。"
                         )
 
                         GuideSection(
@@ -1695,9 +1698,14 @@ struct ResultView: View {
     @Binding var isRecognizing: Bool
     @Binding var answer: AIAnswer?
     let ocrText: String
+    let draftID: String
+    @Binding var autoSend: Bool
     let onAnswer: (AIAnswer) -> Void
 
     let onCompare: () -> Void
+
+    @State private var salePrices: [String: String] = [:]
+    @State private var shippingCosts: [String: String] = [:]
 
     @State private var originalProductName = ""
     @State private var originalBarcode = ""
@@ -1720,8 +1728,10 @@ struct ResultView: View {
         ZStack {
             PremiumAppBackground()
 
+            ScrollViewReader { proxy in
             ScrollView {
                 VStack(spacing: 18) {
+                    Color.clear.frame(height: 0).id("top")
 
                     if let image {
                         Image(uiImage: image)
@@ -1749,6 +1759,8 @@ struct ResultView: View {
                         .padding(.vertical, 12)
                     } else if answer == nil {
                         askCard
+                    } else {
+                        resultCards
                     }
 
                     VStack(
@@ -1918,10 +1930,15 @@ struct ResultView: View {
                         }
                     }
 
+                    if !isRecognizing && answer == nil
+                        && !productName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        resultCards
+                    }
+
                     Button(action: onCompare) {
                         Label(
-                            "どこで売ると得か比べる",
-                            systemImage: "chart.bar.fill"
+                            "出品の準備・近くの買取店",
+                            systemImage: "shippingbox.fill"
                         )
                         .font(.headline)
                         .frame(maxWidth: .infinity)
@@ -1968,14 +1985,22 @@ struct ResultView: View {
                 }
                 .padding(16)
             }
+            .onChange(of: answer) { _ in withAnimation { proxy.scrollTo("top", anchor: .top) } }
+            }
         }
         .navigationTitle("商品確認")
         .navigationBarTitleDisplayMode(.inline)
         .onAppear {
+            if let saved = ListingDraftStore.load(draftID) {
+                salePrices = saved.salePrices
+                shippingCosts = saved.shippingCosts
+            }
             if !isRecognizing {
                 captureOriginalIfNeeded()
             }
         }
+        .onChange(of: salePrices) { _ in savePriceFields() }
+        .onChange(of: shippingCosts) { _ in savePriceFields() }
         .onChange(of: isRecognizing) { newValue in
             if !newValue {
                 captureOriginalIfNeeded()
@@ -1983,10 +2008,35 @@ struct ResultView: View {
         }
     }
 
+    /// 答えを貼り付けたらすぐ出す、値段の比較
+    @ViewBuilder
+    private var resultCards: some View {
+        if let answer, answer.prices.hasUsed, !answer.name.isEmpty, answer.name != productName {
+            Text("この値段は「\(answer.name)」のものです。商品が違うときは、下の「もう一度AIに聞く」を使ってください。")
+                .font(.subheadline.bold())
+                .foregroundStyle(.orange)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        NetProfitCard(prices: answer?.prices, salePrices: $salePrices, shippingCosts: $shippingCosts)
+        AIPriceCard(prices: answer?.prices, query: productName)
+    }
+
+    private func savePriceFields() {
+        guard let saved = ListingDraftStore.load(draftID),
+              saved.salePrices != salePrices || saved.shippingCosts != shippingCosts else { return }
+        ListingDraftStore.update(
+            id: draftID, productName: productName, barcode: detectedBarcode,
+            brand: brand, modelNumber: modelNumber
+        ) { draft in
+            draft.salePrices = salePrices
+            draft.shippingCosts = shippingCosts
+        }
+    }
+
     private var askCard: some View {
         AskAICard(
             image: image, productName: productName, barcode: detectedBarcode,
-            ocrText: ocrText, hasAnswer: answer != nil
+            ocrText: ocrText, hasAnswer: answer != nil, autoSend: $autoSend
         ) { new in
             onAnswer(new)
             // 新しい答えを「元の答え」として覚え直す
@@ -2238,10 +2288,6 @@ struct CompareView: View {
     let brand: String
     let modelNumber: String
     let draftID: String
-    let answer: AIAnswer?
-
-    @State private var salePrices: [String: String] = [:]
-    @State private var shippingCosts: [String: String] = [:]
 
     @StateObject
     private var nearbyStoreLocator =
@@ -2293,21 +2339,6 @@ struct CompareView: View {
                                 .foregroundStyle(.secondary)
                         }
                     }
-
-                    if let answer, answer.prices.hasUsed, !answer.name.isEmpty, answer.name != productName {
-                        Text("この値段は「\(answer.name)」のものです。商品が違うときは、前の画面でもう一度AIに聞いてください。")
-                            .font(.subheadline.bold())
-                            .foregroundStyle(.orange)
-                            .fixedSize(horizontal: false, vertical: true)
-                    }
-
-                    NetProfitCard(
-                        prices: answer?.prices,
-                        salePrices: $salePrices,
-                        shippingCosts: $shippingCosts
-                    )
-
-                    AIPriceCard(prices: answer?.prices, query: productName)
 
                     VStack(
                         alignment: .leading,
@@ -2365,27 +2396,8 @@ struct CompareView: View {
                 .padding(16)
             }
         }
-        .navigationTitle("販売先比較")
+        .navigationTitle("出品の準備")
         .navigationBarTitleDisplayMode(.inline)
-        .onAppear {
-            if let saved = ListingDraftStore.load(draftID) {
-                salePrices = saved.salePrices
-                shippingCosts = saved.shippingCosts
-            }
-            persistPriceFields()
-        }
-        .onChange(of: salePrices) { _ in persistPriceFields() }
-        .onChange(of: shippingCosts) { _ in persistPriceFields() }
-    }
-
-    private func persistPriceFields() {
-        ListingDraftStore.update(
-            id: draftID, productName: productName, barcode: barcode,
-            brand: brand, modelNumber: modelNumber
-        ) { draft in
-            draft.salePrices = salePrices
-            draft.shippingCosts = shippingCosts
-        }
     }
 
     private var buybackSearchTerm: String {

@@ -311,10 +311,29 @@ struct NetProfitDemoView: View {
 
     private let sample = AIPrices(
         mercari: PriceBand(low: 3000, mid: 4500, high: 6800),
-        yahoo: PriceBand(low: 2800, mid: 4200, high: 6000), rakuma: nil, new: 12800
+        yahoo: PriceBand(low: 2800, mid: 4200, high: 6000), rakuma: nil, shop: PriceBand(low: 500, mid: 1000, high: 1500), new: 12800
     )
 
     var body: some View {
+        if mode == "result" {
+            NavigationStack {
+                ResultView(
+                    image: .constant(ResaleItemsHero.heroImage), productName: .constant("Apple iPhone 4S"),
+                    detectedBarcode: .constant(""), recognitionSource: .constant("AIアプリの答え"),
+                    confidence: .constant(98), brand: .constant("Apple"), category: .constant("スマートフォン"),
+                    modelNumber: .constant("A1387"), evidence: .constant(["背面のA1387の文字"]),
+                    candidates: .constant([]), isRecognizing: .constant(false),
+                    answer: .constant(AIAnswer(name: "Apple iPhone 4S", prices: sample)),
+                    ocrText: "", draftID: "demo", autoSend: .constant(false), onAnswer: { _ in }, onCompare: {}
+                )
+            }
+            .preferredColorScheme(.dark)
+        } else {
+            cards
+        }
+    }
+
+    private var cards: some View {
         ZStack {
             PremiumAppBackground()
             ScrollView {

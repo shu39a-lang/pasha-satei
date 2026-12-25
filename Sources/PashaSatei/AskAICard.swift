@@ -8,6 +8,8 @@ struct AskAICard: View {
     let barcode: String
     let ocrText: String
     let hasAnswer: Bool
+    /// true のとき、出てきたらすぐに送り先の一覧を開く(1回だけ)
+    var autoSend: Binding<Bool> = .constant(false)
     let onAnswer: (AIAnswer) -> Void
 
     @State private var shareItems: ShareItems?
@@ -109,6 +111,13 @@ struct AskAICard: View {
         .padding(16)
         .background(Color(red: 20 / 255, green: 38 / 255, blue: 38 / 255), in: RoundedRectangle(cornerRadius: 18))
         .overlay(RoundedRectangle(cornerRadius: 18).stroke(green.opacity(0.6), lineWidth: 1))
+        .task {
+            guard autoSend.wrappedValue else { return }
+            autoSend.wrappedValue = false
+            // カメラの画面が閉じきってから開く
+            try? await Task.sleep(nanoseconds: 700_000_000)
+            if !Task.isCancelled { send() }
+        }
         .sheet(item: $shareItems) { ShareSheet(items: $0.items).presentationDetents([.medium, .large]) }
     }
 
@@ -235,13 +244,17 @@ struct AIPriceCard: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             Text("中古の値段の目安").font(.title3.bold()).foregroundStyle(.white)
-            Text("AIの答えは、間違っていることもあります。売る前に、下のボタンで実際の値段を確かめてください。")
+            Text("AIが調べた目安です。間違っていることもあるので、売る前に実際の値段も見てください。")
                 .font(.caption)
                 .foregroundStyle(.white.opacity(0.8))
                 .fixedSize(horizontal: false, vertical: true)
             site("メルカリ", prices?.mercari, SiteSearch.mercari(query))
             site("Yahoo!フリマ", prices?.yahoo, SiteSearch.yahoo(query))
             site("楽天ラクマ", prices?.rakuma, SiteSearch.rakuma(query))
+            if let shop = prices?.shop {
+                Text("買取店に売ると \(shop.low.formatted())〜\(shop.high.formatted())円くらい")
+                    .font(.subheadline.bold()).foregroundStyle(.white)
+            }
             if let new = prices?.new {
                 Text("新品の値段の目安 \(new.formatted())円").font(.subheadline.bold()).foregroundStyle(.white)
             }

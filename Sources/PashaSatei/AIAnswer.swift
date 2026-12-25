@@ -12,6 +12,8 @@ struct AIPrices: Codable, Equatable {
     var mercari: PriceBand?
     var yahoo: PriceBand?
     var rakuma: PriceBand?
+    /// 買取店に売るときの値段
+    var shop: PriceBand?
     /// 新品の値段
     var new: Int?
 
@@ -39,8 +41,8 @@ enum AIQuestion {
         let name = name.trimmingCharacters(in: .whitespacesAndNewlines)
         var lines: [String] = []
         lines.append(hasPhoto
-            ? "送った写真の商品が何かを調べて、日本での中古の相場を教えてください。"
-            : "「\(name)」について、日本での中古の相場を教えてください。")
+            ? "この写真の商品が何かを調べて、日本で中古として売るときの値段を教えてください。聞き返さずに、今すぐ調べて答えてください。"
+            : "「\(name)」を、日本で中古として売るときの値段を教えてください。聞き返さずに、今すぐ調べて答えてください。")
         if hasPhoto && !name.isEmpty {
             lines.append("商品名は「\(name)」だと思います。違っていたら直してください。")
         }
@@ -59,7 +61,8 @@ enum AIQuestion {
         ・ネット検索を使い、メルカリ、Yahoo!フリマ、楽天ラクマで、最近売れた値段と今の出品の値段を調べてください。
         ・ケースや付属品だけの出品、壊れたもの、まとめ売りの値段は入れないでください。
         ・値段は円の数字だけで書いてください。
-        ・分からない項目は「不明」と書いてください。値段を想像で作らないでください。
+        ・見つからないサイトの値段は、ほかのサイトの値段や知っている相場から目安を書き、理由の行に「(サイト名)は目安」と書いてください。
+        ・まったく分からない項目だけ「不明」と書いてください。
 
         【答え方】
         次の形のまま、説明を付けずに、全部の行をコードブロック(コピーのボタンが付く枠)の中に書いてください。表にはしないでください。
@@ -73,6 +76,7 @@ enum AIQuestion {
         メルカリ: 安め= ふつう= 高め=
         Yahoo!フリマ: 安め= ふつう= 高め=
         楽天ラクマ: 安め= ふつう= 高め=
+        買取店: 安め= ふつう= 高め=
         新品の値段:
         理由: (写真のどこを見て分かったか)
         ほかの候補1:
@@ -94,11 +98,12 @@ enum AIQuestion {
         for (key, text) in fields(raw) {
             // 値段のほかは、最初の1行だけを使う
             let value = firstLine(text)
-            if ["メルカリ", "Yahoo", "ラクマ"].contains(key) {
+            if ["メルカリ", "Yahoo", "ラクマ", "買取店"].contains(key) {
                 guard let b = band(text) else { continue }
                 switch key {
                 case "メルカリ": answer.prices.mercari = b
                 case "Yahoo": answer.prices.yahoo = b
+                case "買取店": answer.prices.shop = b
                 default: answer.prices.rakuma = b
                 }
                 continue
@@ -132,6 +137,7 @@ enum AIQuestion {
         ("メルカリ", "メルカリ"),
         ("Yahoo", #"(?:Yahoo\s*!?|ヤフー|PayPay)\s*フリマ"#),
         ("ラクマ", #"(?:楽天\s*)?ラクマ"#),
+        ("買取店", "買取店|買取価格"),
         ("新品", "新品の値段|新品の?価格|新品"),
         ("理由", "理由|根拠"),
         ("候補", #"(?:ほか|他|その他)の候補\s*\d*"#)

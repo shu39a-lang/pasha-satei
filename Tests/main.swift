@@ -17,6 +17,7 @@ let plain = """
 メルカリ: 安め=2000 ふつう=3000 高め=5000
 Yahoo!フリマ: 安め=1,800 ふつう=2,800 高め=4,500
 楽天ラクマ: 不明
+買取店: 安め=500 ふつう=1000 高め=1500
 新品の値段: 不明
 理由: 背面のA1387の文字
 ほかの候補1: Apple iPhone 4
@@ -29,6 +30,7 @@ check(a?.confidence == 98, "確かさ")
 check(a?.prices.mercari == PriceBand(low: 2000, mid: 3000, high: 5000), "メルカリ")
 check(a?.prices.yahoo == PriceBand(low: 1800, mid: 2800, high: 4500), "Yahoo!フリマ")
 check(a?.prices.rakuma == nil && a?.prices.new == nil, "不明は空にする")
+check(a?.prices.shop == PriceBand(low: 500, mid: 1000, high: 1500), "買取店")
 check(a?.candidates == ["Apple iPhone 4"], "候補")
 
 let messy = """
