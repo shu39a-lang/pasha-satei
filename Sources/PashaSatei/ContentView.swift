@@ -247,8 +247,8 @@ struct ContentView: View {
     var body: some View {
         NavigationStack(path: $path) {
             HomeView(
-                onCamera: { purchases.use { showCamera = true } },
-                onChoosePhoto: { purchases.use { showPhotoPicker = true } },
+                onCamera: { purchases.useJudge { showCamera = true } },
+                onChoosePhoto: { purchases.useJudge { showPhotoPicker = true } },
                 onOpenBuyer: { condition in
                     purchases.use {
                         buyerCondition = condition
@@ -275,7 +275,7 @@ struct ContentView: View {
                         productName: $buyerProductName,
                         barcode: $buyerBarcode,
                         isRecognizing: $buyerIsRecognizing,
-                        onRecognize: { photo in startBuyerRecognition(photo) }
+                        onRecognize: { photo in purchases.useJudge { startBuyerRecognition(photo) } }
                     )
 
                 case .buyerUsed:
@@ -284,7 +284,7 @@ struct ContentView: View {
                         productName: $buyerProductName,
                         barcode: $buyerBarcode,
                         isRecognizing: $buyerIsRecognizing,
-                        onRecognize: { photo in startBuyerRecognition(photo) }
+                        onRecognize: { photo in purchases.useJudge { startBuyerRecognition(photo) } }
                     )
 
                 case .result:
@@ -359,6 +359,15 @@ struct ContentView: View {
         .sheet(isPresented: $purchases.showPaywall, onDismiss: { purchases.paywallClosed() }) {
             PaywallView().environmentObject(purchases)
         }
+        .alert("今日の無料判定は使い切りました", isPresented: $purchases.showJudgeLimit) {
+            Button("購入する") { purchases.openPaywall() }
+            Button("閉じる", role: .cancel) {}
+        } message: {
+            Text("無料体験の間は、写真の判定は1日\(PurchaseStore.trialJudgesPerDay)回までです。明日また使えます。購入すると、回数の上限はなくなります。")
+        }
+        .onReceive(NotificationCenter.default.publisher(for: UIApplication.didBecomeActiveNotification)) { _ in
+            purchases.syncJudgeDay()
+        }
         .photosPicker(isPresented: $showPhotoPicker, selection: $selectedPhoto, matching: .images)
         .fullScreenCover(isPresented: $showCamera) {
     CameraPicker(
@@ -420,6 +429,7 @@ struct ContentView: View {
             image: image, ocrText: local.text, barcode: local.barcode
         )
         if let result, result.ok {
+            purchases.countJudge()
             let name = (result.displayName ?? result.productName ?? "")
                 .trimmingCharacters(in: .whitespacesAndNewlines)
             buyerProductName = name.isEmpty ? (result.candidates?.first ?? "") : name
@@ -464,6 +474,7 @@ struct ContentView: View {
             )
 
         if let gemini, gemini.ok {
+            purchases.countJudge()
             let displayName =
                 gemini.displayName?
                     .trimmingCharacters(

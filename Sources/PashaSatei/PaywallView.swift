@@ -79,10 +79,10 @@ struct PaywallView: View {
     private var terms: some View {
         VStack(alignment: .leading, spacing: 10) {
             if purchases.plan == .notStarted {
-                line("無料体験は、始めてから\(PurchaseStore.trialDays)日間です。すべての機能を使えます。")
+                line("無料体験は、始めてから\(PurchaseStore.trialDays)日間です。すべての機能を使えます。写真の判定は1日\(PurchaseStore.trialJudgesPerDay)回までです。")
             }
             if let price = purchases.priceText {
-                line("続けて使うときの料金は \(price) です。1回だけのお支払いで、ずっと使えます。")
+                line("続けて使うときの料金は \(price) です。1回だけのお支払いで、ずっと使えます。購入すると、1日の回数の上限はなくなります。")
             }
             line("無料体験が終わっても、自動で請求されることはありません。")
             line("無料体験のあと、購入するまでは、写真の判定、値段の比較、商品探しが使えなくなります。前の結果は見られます。")
