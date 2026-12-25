@@ -15,8 +15,6 @@ final class PurchaseStore: ObservableObject {
     nonisolated static let trialID = "com.shu39a.pashasatei.trial7"
     nonisolated static let unlockID = "com.shu39a.pashasatei.unlock"
     nonisolated static let trialDays = 7
-    /// 無料体験の間に、写真を判定できる1日の回数(判定には1回ごとにAIの費用がかかるため)
-    nonisolated static let trialJudgesPerDay = 5
     /// 無料に変えた最初のビルドから、ビルド番号は 100000 + Codemagic の番号になる(codemagic.yaml)。
     /// 最初に入れたビルドがこれより小さい人は、有料アプリのころに買った人
     nonisolated static let freeFromBuild = 100_000
@@ -37,8 +35,6 @@ final class PurchaseStore: ObservableObject {
     @Published private(set) var isBuying = false
     @Published var message: String?
     @Published var showPaywall = false
-    @Published var showJudgeLimit = false
-    @Published private(set) var judgedToday = 0
 
     private let d = UserDefaults.standard
     private var checked = false
@@ -51,7 +47,6 @@ final class PurchaseStore: ObservableObject {
         // 開いた直後だけ前回の状態を使い、すぐ App Store の記録で確かめ直す
         unlocked = d.bool(forKey: "plan.unlocked")
         trialStart = d.object(forKey: "plan.trialStart") as? Date
-        syncJudgeDay()
     }
 
     // MARK: - いまの状態
@@ -89,7 +84,7 @@ final class PurchaseStore: ObservableObject {
         switch plan {
         case .unlocked: return nil
         case .notStarted: return "7日間無料で始める・購入する"
-        case .trial(let n): return "無料体験中(あと\(n)日・今日の判定あと\(judgesLeft)回) 購入する"
+        case .trial(let n): return "無料体験中(あと\(n)日) 購入する"
         case .expired: return "無料体験が終わりました 購入する"
         }
     }
@@ -110,53 +105,6 @@ final class PurchaseStore: ObservableObject {
                 showPaywall = true
             }
         }
-    }
-
-    // MARK: - 無料体験の1日の回数
-
-    /// 今日あと何回判定できるか。購入した人には上限がない
-    var judgesLeft: Int { max(0, Self.trialJudgesPerDay - judgedToday) }
-
-    private var hasJudgeLimit: Bool {
-        if testFree { return false }
-        if case .trial = plan { return true }
-        return false
-    }
-
-    /// 日付が変わっていたら、数え直す
-    func syncJudgeDay() {
-        let c = Calendar.current.dateComponents([.year, .month, .day], from: Date())
-        let today = "\(c.year ?? 0)-\(c.month ?? 0)-\(c.day ?? 0)"
-        if d.string(forKey: "judge.day") != today {
-            d.set(today, forKey: "judge.day")
-            d.set(0, forKey: "judge.count")
-        }
-        let count = d.integer(forKey: "judge.count")
-        if judgedToday != count { judgedToday = count }
-    }
-
-    /// 写真の判定へ進む操作に使う。上限に達していたら、案内を出して止める
-    func useJudge(_ action: @escaping @MainActor () -> Void) {
-        use {
-            self.syncJudgeDay()
-            if self.hasJudgeLimit && self.judgesLeft == 0 {
-                // カメラや写真を選ぶ画面が閉じきってから案内を出す
-                Task {
-                    try? await Task.sleep(nanoseconds: 700_000_000)
-                    self.showJudgeLimit = true
-                }
-            } else {
-                action()
-            }
-        }
-    }
-
-    /// AIの判定が成功したときに1回数える
-    func countJudge() {
-        syncJudgeDay()
-        guard hasJudgeLimit else { return }
-        d.set(judgedToday + 1, forKey: "judge.count")
-        judgedToday += 1
     }
 
     func openPaywall() {

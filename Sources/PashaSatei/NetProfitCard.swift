@@ -14,8 +14,6 @@ enum NetProfit {
     struct Row: Identifiable {
         let site: Site
         let price: Int
-        /// 値段のもとになった出品の数。推定のときは nil
-        let sampleCount: Int?
         let isEstimated: Bool
         let fee: Int
         let shipping: Int
@@ -53,15 +51,10 @@ enum NetProfit {
         sellURL: "https://fril.jp/item/new"
     )
 
-    /// 出品中の値段から、売値の目安を出す。
-    /// 早く売る = 安いほうから4分の1の値段 / 相場なみ = 真ん中の値段
-    static func suggestedPrice(_ prices: [Int], mode: Mode) -> Int? {
-        let sorted = prices.filter { $0 > 0 }.sorted()
-        guard !sorted.isEmpty else { return nil }
-        let value = mode == .quick
-            ? sorted[(sorted.count - 1) / 4]
-            : MarketPriceSearch.median(sorted)
-        return roundedPrice(value)
+    /// 早く売る = 安めの値段 / 相場なみ = ふつうの値段
+    static func suggestedPrice(_ band: PriceBand?, mode: Mode) -> Int? {
+        guard let band else { return nil }
+        return roundedPrice(mode == .quick ? band.low : band.mid)
     }
 
     /// 値付けしやすいように、下の桁を切り捨てる
@@ -71,37 +64,33 @@ enum NetProfit {
     }
 
     static func row(
-        site: Site, price: Int, sampleCount: Int?, isEstimated: Bool, shipping: Int
+        site: Site, price: Int, isEstimated: Bool, shipping: Int
     ) -> Row {
         Row(
-            site: site, price: price, sampleCount: sampleCount, isEstimated: isEstimated,
+            site: site, price: price, isEstimated: isEstimated,
             fee: Int((Double(price) * site.feeRate).rounded(.down)), shipping: shipping
         )
     }
 
     /// 手取りの多い順
     static func rows(
-        mercari mercariPrices: [Int], rakuma rakumaPrices: [Int],
-        mode: Mode, customPrice: Int?, shipping: Int
+        prices: AIPrices?, mode: Mode, customPrice: Int?, shipping: Int
     ) -> [Row] {
         let result: [Row]
         if mode == .custom {
             guard let customPrice, customPrice > 0 else { return [] }
             result = [mercari, yahoo, rakuma].map {
-                row(site: $0, price: customPrice, sampleCount: nil, isEstimated: false, shipping: shipping)
+                row(site: $0, price: customPrice, isEstimated: false, shipping: shipping)
             }
         } else {
-            // Yahoo!フリマの出品は取得していないので、ほかの2サイトの値段から推定する
-            guard let combined = suggestedPrice(mercariPrices + rakumaPrices, mode: mode) else { return [] }
-            result = [
-                (mercari, mercariPrices), (yahoo, []), (rakuma, rakumaPrices)
-            ].map { (site: Site, prices: [Int]) in
-                let own = suggestedPrice(prices, mode: mode)
-                return row(
-                    site: site, price: own ?? combined,
-                    sampleCount: own == nil ? nil : prices.count,
-                    isEstimated: own == nil, shipping: shipping
-                )
+            let bands = [(mercari, prices?.mercari), (yahoo, prices?.yahoo), (rakuma, prices?.rakuma)]
+            let known = bands.compactMap { suggestedPrice($0.1, mode: mode) }
+            guard !known.isEmpty else { return [] }
+            // 答えがなかったサイトは、ほかのサイトの平均から推定する
+            let average = roundedPrice(known.reduce(0, +) / known.count)
+            result = bands.map { site, band in
+                let own = suggestedPrice(band, mode: mode)
+                return row(site: site, price: own ?? average, isEstimated: own == nil, shipping: shipping)
             }
         }
         return result.sorted { $0.net > $1.net }
@@ -110,9 +99,7 @@ enum NetProfit {
 
 /// 「どこで売ると一番得か」を手取りで比べるカード
 struct NetProfitCard: View {
-    let mercari: YahooPriceResponse?
-    let rakuma: YahooPriceResponse?
-    let isLoading: Bool
+    let prices: AIPrices?
     @Binding var salePrices: [String: String]
     @Binding var shippingCosts: [String: String]
 
@@ -142,8 +129,7 @@ struct NetProfitCard: View {
 
     private var rows: [NetProfit.Row] {
         NetProfit.rows(
-            mercari: mercari?.items.map(\.price) ?? [],
-            rakuma: rakuma?.items.map(\.price) ?? [],
+            prices: prices,
             mode: mode,
             customPrice: Int(salePrices[Self.customKey] ?? ""),
             shipping: shipping
@@ -193,14 +179,6 @@ struct NetProfitCard: View {
 
             if let best = rows.first {
                 bestPanel(best)
-                if isLoading && mode != .custom {
-                    HStack(spacing: 8) {
-                        ProgressView().tint(green)
-                        Text("残りのサイトを調べています。金額が変わることがあります")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                    }
-                }
                 VStack(spacing: 8) {
                     ForEach(rows) { siteRow($0, isBest: $0.net == best.net) }
                 }
@@ -208,15 +186,8 @@ struct NetProfitCard: View {
                 Text("値段を入れると、手取りを計算します。")
                     .font(.subheadline)
                     .foregroundStyle(.secondary)
-            } else if isLoading {
-                HStack(spacing: 8) {
-                    ProgressView().tint(green)
-                    Text("値段を調べています…")
-                        .font(.subheadline)
-                        .foregroundStyle(.secondary)
-                }
             } else {
-                Text("値段の目安を出せませんでした。「自分で決める」を押すと、値段を入れて比べられます。")
+                Text("AIの答えに値段がまだありません。「自分で決める」を押すと、値段を入れて比べられます。")
                     .font(.subheadline)
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
@@ -224,7 +195,7 @@ struct NetProfitCard: View {
 
             shippingPicker
 
-            Text("出品中の値段から計算した目安です。その値段で売れるとは限りません。送料はメルカリ便の料金をもとにした目安です。売上金の振込手数料は入っていません。")
+            Text("AIが答えた値段から計算した目安です。その値段で売れるとは限りません。送料はメルカリ便の料金をもとにした目安です。売上金の振込手数料は入っていません。")
                 .font(.caption2)
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
@@ -299,8 +270,7 @@ struct NetProfitCard: View {
 
     private func sourceNote(_ row: NetProfit.Row) -> String? {
         if row.isEstimated { return "売値は、ほかのサイトの値段からの推定です" }
-        guard let count = row.sampleCount else { return nil }
-        return count < 3 ? "出品中 \(count)件だけの値段なので、参考程度です" : "出品中 \(count)件の値段から計算"
+        return nil
     }
 
     private var shippingPicker: some View {
@@ -328,36 +298,35 @@ struct NetProfitCard: View {
 }
 
 #if DEBUG
-/// 画面の自動確認用。`-demo tedori` を付けて起動したときだけ出る
+/// 画面の自動確認用。`-demo quick` などを付けて起動したときだけ出る
 struct NetProfitDemoView: View {
     @State private var salePrices: [String: String]
     @State private var shippingCosts: [String: String] = [:]
+    private let mode: String
 
     init(mode: String) {
+        self.mode = mode
         _salePrices = State(initialValue: ["tedori.mode": mode, "tedori.customPrice": "5000"])
     }
 
-    private func sample(_ prices: [Int]) -> YahooPriceResponse {
-        YahooPriceResponse(
-            ok: true, source: nil, query: nil, count: prices.count,
-            minPrice: prices.min() ?? 0, medianPrice: 0, maxPrice: prices.max() ?? 0,
-            items: prices.enumerated().map {
-                YahooPriceItem(name: "見本\($0.offset)", price: $0.element, url: "https://example.com/\($0.offset)",
-                               imageUrl: nil, seller: nil, condition: nil)
-            },
-            error: nil
-        )
-    }
+    private let sample = AIPrices(
+        mercari: PriceBand(low: 3000, mid: 4500, high: 6800),
+        yahoo: PriceBand(low: 2800, mid: 4200, high: 6000), rakuma: nil, new: 12800
+    )
 
     var body: some View {
         ZStack {
             PremiumAppBackground()
             ScrollView {
-                NetProfitCard(
-                    mercari: sample([9800, 10500, 11200, 12000, 12800, 13500, 14800, 16000]),
-                    rakuma: sample([10800, 11900, 12500, 13900, 15000]),
-                    isLoading: false, salePrices: $salePrices, shippingCosts: $shippingCosts
-                )
+                VStack(spacing: 18) {
+                    if mode == "ask" {
+                        AskAICard(image: ResaleItemsHero.heroImage, productName: "", barcode: "", ocrText: "", hasAnswer: false) { _ in }
+                    } else if mode == "price" {
+                        AIPriceCard(prices: sample, query: "iPhone 4S")
+                    } else {
+                        NetProfitCard(prices: sample, salePrices: $salePrices, shippingCosts: $shippingCosts)
+                    }
+                }
                 .padding(16)
             }
         }

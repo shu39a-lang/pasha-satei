@@ -11,6 +11,10 @@ jobs:
     timeout-minutes: 40
     steps:
       - uses: actions/checkout@v4
+      - name: Check reading of AI answers
+        run: |
+          swiftc -o /tmp/answer Sources/PashaSatei/AIAnswer.swift Tests/main.swift
+          /tmp/answer
       - run: brew install xcodegen
       - run: xcodegen generate
       - name: Build for simulator
@@ -32,7 +36,7 @@ jobs:
             N=$(echo "$NAME" | tr ' ' '_')
             xcrun simctl launch "$U" com.shu39a.pashasatei; sleep 12
             xcrun simctl io "$U" screenshot "shots/${N}_home.png"
-            for M in quick custom paywall; do
+            for M in ask quick price custom paywall; do
               xcrun simctl terminate "$U" com.shu39a.pashasatei || true
               xcrun simctl launch "$U" com.shu39a.pashasatei -demo $M; sleep 6
               xcrun simctl io "$U" screenshot "shots/${N}_$M.png"

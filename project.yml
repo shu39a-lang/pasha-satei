@@ -2,6 +2,7 @@ name: PashaSatei
 
 options:
   bundleIdPrefix: com.shu39a
+  developmentLanguage: ja
   deploymentTarget:
     iOS: "16.0"
 
