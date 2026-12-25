@@ -12,7 +12,11 @@ struct PashaSateiApp: App {
     private var root: some View {
         #if DEBUG
         if let mode = UserDefaults.standard.string(forKey: "demo") {
-            NetProfitDemoView(mode: mode)
+            if mode == "paywall" {
+                PaywallView().environmentObject(PurchaseStore.shared)
+            } else {
+                NetProfitDemoView(mode: mode)
+            }
         } else {
             ContentView()
         }

@@ -29,7 +29,8 @@ workflows:
       - name: Set automatic build number
         script: |
           cd "$CM_BUILD_DIR"
-          AUTO_BUILD_NUMBER=$(($PROJECT_BUILD_NUMBER + 100))
+          # 有料アプリのころ(100000未満)に買った人を見分けるため、小さくしない
+          AUTO_BUILD_NUMBER=$(($PROJECT_BUILD_NUMBER + 100000))
           echo "Automatic build number: $AUTO_BUILD_NUMBER"
           agvtool new-version -all "$AUTO_BUILD_NUMBER"
 

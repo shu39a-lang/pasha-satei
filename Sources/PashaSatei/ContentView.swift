@@ -219,6 +219,8 @@ enum BuyerCondition: String {
 }
 
 struct ContentView: View {
+    @StateObject private var purchases = PurchaseStore.shared   // 料金
+    @State private var showPhotoPicker = false
     @State private var path: [AppRoute] = []
     @State private var selectedImage: UIImage?
     @State private var selectedPhoto: PhotosPickerItem?
@@ -245,15 +247,19 @@ struct ContentView: View {
     var body: some View {
         NavigationStack(path: $path) {
             HomeView(
-                selectedPhoto: $selectedPhoto,
-                showCamera: $showCamera,
+                onCamera: { purchases.use { showCamera = true } },
+                onChoosePhoto: { purchases.use { showPhotoPicker = true } },
                 onOpenBuyer: { condition in
-                    buyerCondition = condition
-                    buyerImage = nil
-                    buyerProductName = ""
-                    buyerBarcode = ""
-                    path.append(condition == .new ? .buyerNew : .buyerUsed)
+                    purchases.use {
+                        buyerCondition = condition
+                        buyerImage = nil
+                        buyerProductName = ""
+                        buyerBarcode = ""
+                        path.append(condition == .new ? .buyerNew : .buyerUsed)
+                    }
                 },
+                planText: purchases.homeText,
+                onOpenPlan: { purchases.openPaywall() },
                 hasPreviousResult: hasPreviousSearchResult,
                 onOpenPreviousResult: {
                     if hasPreviousSearchResult {
@@ -306,15 +312,14 @@ struct ContentView: View {
                                 return
                             }
 
-                            path.append(
-                                .compare(
-                                    productName: selectedName,
-                                    barcode: detectedBarcode,
-                                    brand: brand,
-                                    modelNumber: modelNumber,
-                                    draftID: draftID
-                                )
+                            let route = AppRoute.compare(
+                                productName: selectedName,
+                                barcode: detectedBarcode,
+                                brand: brand,
+                                modelNumber: modelNumber,
+                                draftID: draftID
                             )
+                            purchases.use { path.append(route) }
                         }
                     )
                     .id(draftID)
@@ -350,6 +355,11 @@ struct ContentView: View {
             hasPreviousSearchResult = true
         }
         .preferredColorScheme(.dark)
+        .task { purchases.start() }
+        .sheet(isPresented: $purchases.showPaywall, onDismiss: { purchases.paywallClosed() }) {
+            PaywallView().environmentObject(purchases)
+        }
+        .photosPicker(isPresented: $showPhotoPicker, selection: $selectedPhoto, matching: .images)
         .fullScreenCover(isPresented: $showCamera) {
     CameraPicker(
         onImage: { image in
@@ -542,9 +552,11 @@ struct ContentView: View {
 }
 
 struct HomeView: View {
-    @Binding var selectedPhoto: PhotosPickerItem?
-    @Binding var showCamera: Bool
+    let onCamera: () -> Void
+    let onChoosePhoto: () -> Void
     let onOpenBuyer: (BuyerCondition) -> Void
+    let planText: String?
+    let onOpenPlan: () -> Void
 
     @State private var showUsageGuide = false
 
@@ -557,9 +569,11 @@ struct HomeView: View {
 
             GeometryReader { geometry in
                 HomeScreenContent(
-                    selectedPhoto: $selectedPhoto,
-                    showCamera: $showCamera,
+                    onCamera: onCamera,
+                    onChoosePhoto: onChoosePhoto,
                     onOpenBuyer: onOpenBuyer,
+                    planText: planText,
+                    onOpenPlan: onOpenPlan,
                     showUsageGuide: $showUsageGuide,
                     hasPreviousResult: hasPreviousResult,
                     onOpenPreviousResult: onOpenPreviousResult,
@@ -578,9 +592,11 @@ struct HomeView: View {
 }
 
 struct HomeScreenContent: View {
-    @Binding var selectedPhoto: PhotosPickerItem?
-    @Binding var showCamera: Bool
+    let onCamera: () -> Void
+    let onChoosePhoto: () -> Void
     let onOpenBuyer: (BuyerCondition) -> Void
+    let planText: String?
+    let onOpenPlan: () -> Void
     @Binding var showUsageGuide: Bool
 
     let hasPreviousResult: Bool
@@ -592,13 +608,11 @@ struct HomeScreenContent: View {
             VStack(alignment: .leading, spacing: compact ? 15 : 20) {
                 HomeHeroSection(compact: compact)
 
-                HomeCameraButton(compact: compact) {
-                    showCamera = true
-                }
+                HomeCameraButton(compact: compact, action: onCamera)
                 .frame(maxWidth: .infinity)
 
                 HStack(spacing: 12) {
-                    HomePhotoPicker(selectedPhoto: $selectedPhoto, compact: compact)
+                    HomePhotoPicker(action: onChoosePhoto)
                     if hasPreviousResult {
                         HomePreviousButton(compact: compact, action: onOpenPreviousResult)
                     }
@@ -608,6 +622,21 @@ struct HomeScreenContent: View {
 
                 HomeGuideButton(compact: compact) {
                     showUsageGuide = true
+                }
+
+                if let planText {
+                    Button(action: onOpenPlan) {
+                        Text(planText)
+                            .font(.subheadline.bold())
+                            .foregroundStyle(Color(red: 255 / 255, green: 214 / 255, blue: 67 / 255))
+                            .frame(maxWidth: .infinity, minHeight: 44)
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 12)
+                                    .stroke(Color(red: 255 / 255, green: 214 / 255, blue: 67 / 255).opacity(0.5), lineWidth: 1)
+                            )
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
                 }
 
                 Link(destination: URL(string: "https://github.com/shu39a-lang/pasha-satei/blob/main/PRIVACY.md")!) {
@@ -1554,14 +1583,10 @@ struct HomeCameraButton: View {
 }
 
 struct HomePhotoPicker: View {
-    @Binding var selectedPhoto: PhotosPickerItem?
-    let compact: Bool
+    let action: () -> Void
 
     var body: some View {
-        PhotosPicker(
-            selection: $selectedPhoto,
-            matching: .images
-        ) {
+        Button(action: action) {
             HStack(spacing: 5) {
                 Image(
                     systemName:

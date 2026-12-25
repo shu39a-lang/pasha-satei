@@ -24,7 +24,7 @@ jobs:
         run: |
           mkdir shots
           APP=dd/Build/Products/Debug-iphonesimulator/PashaSatei.app
-          for NAME in "iPhone 16" "iPhone 16e"; do
+          for NAME in "iPhone 16e"; do
             U=$(xcrun simctl list devices available | grep "$NAME (" | head -1 | grep -oE '[0-9A-F-]{36}')
             [ -z "$U" ] && continue
             xcrun simctl boot "$U"; xcrun simctl bootstatus "$U" -b
@@ -32,7 +32,7 @@ jobs:
             N=$(echo "$NAME" | tr ' ' '_')
             xcrun simctl launch "$U" com.shu39a.pashasatei; sleep 12
             xcrun simctl io "$U" screenshot "shots/${N}_home.png"
-            for M in quick custom; do
+            for M in quick custom paywall; do
               xcrun simctl terminate "$U" com.shu39a.pashasatei || true
               xcrun simctl launch "$U" com.shu39a.pashasatei -demo $M; sleep 6
               xcrun simctl io "$U" screenshot "shots/${N}_$M.png"
