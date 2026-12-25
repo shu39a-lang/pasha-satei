@@ -14,6 +14,8 @@ struct PashaSateiApp: App {
         if let mode = UserDefaults.standard.string(forKey: "demo") {
             if mode == "paywall" {
                 PaywallView().environmentObject(PurchaseStore.shared)
+            } else if ["wait", "result", "compare", "picture"].contains(mode) {
+                FlowDemoView(mode: mode)
             } else {
                 NetProfitDemoView(mode: mode)
             }

@@ -1,16 +1,22 @@
 import SwiftUI
 import UIKit
 
+/// AIアプリに聞く準備の状態
+struct AIAsk {
+    var ocrText = ""
+    /// 写真の文字の読み取りが終わったか
+    var ready = false
+    /// true のとき、送り先の一覧を自動で開く(1回だけ)
+    var autoSend = false
+}
+
 /// 「①写真をAIに送る → ②答えを貼り付ける」のカード。AIは使う人が自分のアプリで使う
 struct AskAICard: View {
     let image: UIImage?
-    let productName: String
     let barcode: String
-    let ocrText: String
-    let hasAnswer: Bool
-    /// true のとき、出てきたらすぐに送り先の一覧を開く(1回だけ)
-    var autoSend: Binding<Bool> = .constant(false)
-    let onAnswer: (AIAnswer) -> Void
+    @Binding var ask: AIAsk
+    /// nil は「自分で入力する」を押したとき
+    let onAnswer: (AIAnswer?) -> Void
 
     @State private var shareItems: ShareItems?
     @State private var message = ""
@@ -25,33 +31,27 @@ struct AskAICard: View {
     }
 
     private var question: String {
-        AIQuestion.text(hasPhoto: image != nil, name: productName, barcode: barcode, ocrText: ocrText)
-    }
-
-    private var canAsk: Bool {
-        image != nil || !productName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        AIQuestion.text(barcode: barcode, ocrText: ask.ocrText)
     }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
-            Text(hasAnswer ? "もう一度AIに聞く" : "AIに聞く")
+            Text("AIに聞く")
                 .font(.title3.bold())
                 .foregroundStyle(.white)
 
-            step("1", image == nil ? "質問をAIアプリに送る" : "写真と質問をAIアプリに送る")
+            step("1", "写真と質問をAIアプリに送る")
             Button(action: send) {
-                Label(image == nil ? "質問をAIに送る" : "写真と質問をAIに送る", systemImage: "square.and.arrow.up")
+                Label("写真と質問をAIに送る", systemImage: "square.and.arrow.up")
                     .font(.headline)
                     .frame(maxWidth: .infinity, minHeight: 54)
                     .foregroundStyle(.black)
                     .background(gold, in: RoundedRectangle(cornerRadius: 12))
             }
             .buttonStyle(.plain)
-            .disabled(!canAsk)
-            .opacity(canAsk ? 1 : 0.5)
-            Text(image == nil
-                 ? "ChatGPTやGeminiなどを選んで、送ってください。"
-                 : "写真の下に質問文を付けた画像を送ります。ChatGPTやGeminiなどを選んで、そのまま送信してください。")
+            .disabled(image == nil || !ask.ready)
+            .opacity(image == nil || !ask.ready ? 0.5 : 1)
+            Text("写真の下に質問文を付けた画像を送ります。ChatGPTやGeminiなどを選んで、そのまま送信してください。")
                 .font(.caption)
                 .foregroundStyle(.white.opacity(0.8))
                 .fixedSize(horizontal: false, vertical: true)
@@ -96,12 +96,12 @@ struct AskAICard: View {
                             UIPasteboard.general.string = question
                             show("質問文をコピーしました。")
                         }
-                        .disabled(!canAsk)
                     }
                     HStack(spacing: 8) {
                         Link(destination: URL(string: "https://chatgpt.com/")!) { smallLabel("ChatGPTを開く") }
                         Link(destination: URL(string: "https://gemini.google.com/")!) { smallLabel("Geminiを開く") }
                     }
+                    small("AIに聞かずに、自分で商品名を入力する") { onAnswer(nil) }
                 }
                 .padding(.top, 8)
             }
@@ -111,12 +111,13 @@ struct AskAICard: View {
         .padding(16)
         .background(Color(red: 20 / 255, green: 38 / 255, blue: 38 / 255), in: RoundedRectangle(cornerRadius: 18))
         .overlay(RoundedRectangle(cornerRadius: 18).stroke(green.opacity(0.6), lineWidth: 1))
-        .task {
-            guard autoSend.wrappedValue else { return }
-            autoSend.wrappedValue = false
+        .task(id: ask.autoSend) {
+            guard ask.autoSend else { return }
             // カメラの画面が閉じきってから開く
             try? await Task.sleep(nanoseconds: 700_000_000)
-            if !Task.isCancelled { send() }
+            guard !Task.isCancelled else { return }
+            send()
+            ask.autoSend = false
         }
         .sheet(item: $shareItems) { ShareSheet(items: $0.items).presentationDetents([.medium, .large]) }
     }
@@ -151,15 +152,13 @@ struct AskAICard: View {
     }
 
     private func send() {
+        guard let image else { return }
         message = ""
-        shareItems = ShareItems(items: [image.map { Self.picture($0, question: question) as Any } ?? question])
+        shareItems = ShareItems(items: [Self.picture(image, question: question)])
     }
 
     private func receive(_ text: String) {
         if let answer = AIQuestion.parse(text) {
-            show(answer.prices.hasUsed
-                 ? "答えを読み取りました。"
-                 : "商品名を読み取りました。値段は答えに入っていませんでした。")
             onAnswer(answer)
         } else if AIQuestion.isQuestion(text) {
             show("貼り付けたのは質問文でした。AIアプリで答えが出たら、その答えをコピーしてから、もう一度押してください。", error: true)
@@ -210,91 +209,32 @@ private struct ShareSheet: UIViewControllerRepresentable {
     func updateUIViewController(_ controller: UIActivityViewController, context: Context) {}
 }
 
-/// 各サイトの検索ページ。ブラウザやアプリで開くだけで、このアプリは中身を取りに行かない
-enum SiteSearch {
-    private static func url(_ base: String, _ items: [(String, String)] = []) -> URL {
-        var c = URLComponents(string: base)!
-        if !items.isEmpty { c.queryItems = items.map { URLQueryItem(name: $0.0, value: $0.1) } }
-        // 「+」は空白と読まれるので置きかえる
-        c.percentEncodedQuery = c.percentEncodedQuery?.replacingOccurrences(of: "+", with: "%2B")
-        return c.url!
-    }
-
-    private static func path(_ base: String, _ query: String) -> URL {
-        var allowed = CharacterSet.alphanumerics
-        allowed.insert(charactersIn: "-_.~")
-        let q = query.addingPercentEncoding(withAllowedCharacters: allowed) ?? ""
-        return URL(string: base + q) ?? URL(string: base)!
-    }
-
-    static func mercari(_ q: String) -> URL { url("https://jp.mercari.com/search", [("keyword", q)]) }
-    static func yahoo(_ q: String) -> URL { path("https://paypayfleamarket.yahoo.co.jp/search/", q) }
-    static func rakuma(_ q: String) -> URL { url("https://fril.jp/s", [("query", q)]) }
-    static func amazon(_ q: String) -> URL { url("https://www.amazon.co.jp/s", [("k", q)]) }
-    static func rakuten(_ q: String) -> URL { path("https://search.rakuten.co.jp/search/mall/", q) }
-}
-
-/// AIが答えた値段と、実際の出品を見るボタン
-struct AIPriceCard: View {
-    let prices: AIPrices?
-    let query: String
-
-    private let gold = Color(red: 255 / 255, green: 214 / 255, blue: 67 / 255)
+#if DEBUG
+/// 画面の自動確認用
+struct FlowDemoView: View {
+    let mode: String
+    @State private var image: UIImage? = ResaleItemsHero.heroImage
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            Text("中古の値段の目安").font(.title3.bold()).foregroundStyle(.white)
-            Text("AIが調べた目安です。間違っていることもあるので、売る前に実際の値段も見てください。")
-                .font(.caption)
-                .foregroundStyle(.white.opacity(0.8))
-                .fixedSize(horizontal: false, vertical: true)
-            site("メルカリ", prices?.mercari, SiteSearch.mercari(query))
-            site("Yahoo!フリマ", prices?.yahoo, SiteSearch.yahoo(query))
-            site("楽天ラクマ", prices?.rakuma, SiteSearch.rakuma(query))
-            if let shop = prices?.shop {
-                Text("買取店に売ると \(shop.low.formatted())〜\(shop.high.formatted())円くらい")
-                    .font(.subheadline.bold()).foregroundStyle(.white)
-            }
-            if let new = prices?.new {
-                Text("新品の値段の目安 \(new.formatted())円").font(.subheadline.bold()).foregroundStyle(.white)
-            }
-        }
-        .padding(16)
-        .background(Color(red: 34 / 255, green: 40 / 255, blue: 46 / 255), in: RoundedRectangle(cornerRadius: 18))
-    }
-
-    private func site(_ name: String, _ band: PriceBand?, _ link: URL) -> some View {
-        VStack(alignment: .leading, spacing: 8) {
-            Text(name).font(.headline).foregroundStyle(.white)
-            if let band {
-                HStack(spacing: 8) {
-                    price("安め", band.low)
-                    price("ふつう", band.mid)
-                    price("高め", band.high)
-                }
+        NavigationStack {
+            if mode == "picture" {
+                Image(uiImage: AskAICard.picture(ResaleItemsHero.heroImage, question: AIQuestion.text(barcode: "", ocrText: "Model A1387")))
+                    .resizable().scaledToFit()
+            } else if mode == "compare" {
+                CompareView(image: $image, productName: "Apple iPhone 4S ブラック", barcode: "", brand: "Apple",
+                            modelNumber: "A1387", draftID: "demo")
             } else {
-                Text("値段の答えはありません").font(.caption).foregroundStyle(.white.opacity(0.7))
-            }
-            Link(destination: link) {
-                Text("\(name)で実際の値段を見る")
-                    .font(.caption.bold())
-                    .foregroundStyle(.white)
-                    .frame(maxWidth: .infinity, minHeight: 44)
-                    .background(Color.white.opacity(0.12), in: RoundedRectangle(cornerRadius: 10))
+                ResultView(
+                    image: $image, productName: .constant(mode == "wait" ? "" : "Apple iPhone 4S ブラック"),
+                    detectedBarcode: .constant(""), recognitionSource: .constant(mode == "wait" ? "" : "AIアプリの答え"),
+                    confidence: .constant(mode == "wait" ? 0 : 98), brand: .constant(mode == "wait" ? "" : "Apple"),
+                    category: .constant(mode == "wait" ? "" : "スマートフォン"), modelNumber: .constant(mode == "wait" ? "" : "A1387"),
+                    evidence: .constant([]), candidates: .constant([]), isRecognizing: .constant(mode == "wait"),
+                    ask: .constant(AIAsk(ready: true)), onAnswer: { _ in }, onCompare: {}
+                )
             }
         }
-        .padding(12)
-        .background(Color.white.opacity(0.05), in: RoundedRectangle(cornerRadius: 12))
-    }
-
-    private func price(_ title: String, _ value: Int) -> some View {
-        VStack(alignment: .leading, spacing: 2) {
-            Text(title).font(.caption2).foregroundStyle(.white.opacity(0.7))
-            Text("\(value.formatted())円")
-                .font(.subheadline.bold()).foregroundStyle(gold)
-                .lineLimit(1).minimumScaleFactor(0.7)
-        }
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .accessibilityElement(children: .combine)
+        .preferredColorScheme(.dark)
     }
 }
+#endif

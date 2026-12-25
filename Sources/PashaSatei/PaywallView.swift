@@ -84,9 +84,9 @@ struct PaywallView: View {
             if let price = purchases.priceText {
                 line("続けて使うときの料金は \(price) です。1回だけのお支払いで、ずっと使えます。")
             }
-            line("商品や値段を調べるには、ChatGPTやGeminiなどのAIアプリが別に必要です(無料で使える範囲で大丈夫です)。")
+            line("写真から商品名を調べるには、ChatGPTやGeminiなどのAIアプリが別に必要です(無料で使える範囲で大丈夫です)。")
             line("無料体験が終わっても、自動で請求されることはありません。")
-            line("無料体験のあと、購入するまでは、新しい写真での査定、値段の比較、商品探しが使えなくなります。前の結果は見られます。")
+            line("無料体験のあと、購入するまでは、写真の判定、値段の比較、商品探しが使えなくなります。前の結果は見られます。")
         }
         .padding(16)
         .frame(maxWidth: .infinity, alignment: .leading)

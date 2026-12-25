@@ -3,10 +3,8 @@
 写真の商品を、使う人のAIアプリ(ChatGPT・Geminiなど)に見せ、答えを貼り戻して、どこで売ると得かを比べるアプリ。
 
 ## 仕組み
-- サーバーもAIのAPIも使わない。アプリからの通信は、App Store の購入と地図(近くの買取店)だけ
-- 質問文と答えの読み取りは `AIAnswer.swift`、送る・貼り付ける画面は `AskAICard.swift`
-- 各フリマの手数料は `NetProfitCard.swift`
-- 1.0 は Google Cloud のサーバーを使っている。1.1 が公開されるまで止めない
+- 写真の判定は、使う人のAIアプリで行う(AIのAPIは使わない)。質問文と答えの読み取りは `AIAnswer.swift`、送る・貼り付ける画面は `AskAICard.swift`
+- メルカリ・Yahoo!・ラクマの値段と商品の一覧は、Google Cloud Run のサーバーから取る。このサーバーを止めると、値段の比較が動かなくなる
 
 ## Bundle ID
 `com.shu39a.pashasatei`

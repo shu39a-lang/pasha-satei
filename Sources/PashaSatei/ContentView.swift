@@ -6,6 +6,7 @@ import MapKit
 import CoreLocation
 import UniformTypeIdentifiers
 @preconcurrency import Vision
+import OSLog
 
 enum AppRoute: Hashable {
     case buyerNew
@@ -18,6 +19,33 @@ enum AppRoute: Hashable {
         modelNumber: String,
         draftID: String
     )
+}
+
+struct YahooPriceItem: Codable, Identifiable, Sendable {
+    let name: String
+    let price: Int
+    let url: String
+    let imageUrl: String?
+    let seller: String?
+    let condition: String?
+
+    var id: String {
+        url.isEmpty
+        ? "\(name)-\(price)"
+        : url
+    }
+}
+
+struct YahooPriceResponse: Codable, Sendable {
+    let ok: Bool
+    let source: String?
+    let query: String?
+    let count: Int
+    let minPrice: Int
+    let medianPrice: Int
+    let maxPrice: Int
+    let items: [YahooPriceItem]
+    let error: String?
 }
 
 struct LocalRecognitionResult {
@@ -54,7 +82,6 @@ private struct SavedListingDraft: Codable {
     var salePrices: [String: String] = [:]
     var shippingCosts: [String: String] = [:]
     var extraPhotoCount: Int = 0
-    var answer: AIAnswer?
 }
 
 private enum ListingDraftStore {
@@ -182,6 +209,12 @@ struct ContentView: View {
     @State private var selectedImage: UIImage?
     @State private var selectedPhoto: PhotosPickerItem?
     @State private var showCamera = false
+    @State private var buyerCondition: BuyerCondition = .used
+    @State private var buyerImage: UIImage?
+    @State private var buyerProductName = ""
+    @State private var buyerBarcode = ""
+    @State private var buyerIsRecognizing = false
+    @State private var buyerAsk = AIAsk()
 
     @State private var productName = ""
     @State private var detectedBarcode = ""
@@ -192,10 +225,8 @@ struct ContentView: View {
     @State private var modelNumber = ""
     @State private var evidence: [String] = []
     @State private var candidates: [String] = []
-    @State private var ocrText = ""
-    @State private var answer: AIAnswer?
     @State private var isRecognizing = false
-    @State private var autoSend = false
+    @State private var ask = AIAsk()
     @State private var hasPreviousSearchResult = false
     @State private var draftID = UUID().uuidString
 
@@ -206,6 +237,11 @@ struct ContentView: View {
                 onChoosePhoto: { purchases.use { showPhotoPicker = true } },
                 onOpenBuyer: { condition in
                     purchases.use {
+                        buyerCondition = condition
+                        buyerImage = nil
+                        buyerProductName = ""
+                        buyerBarcode = ""
+                        buyerIsRecognizing = false
                         path.append(condition == .new ? .buyerNew : .buyerUsed)
                     }
                 },
@@ -221,10 +257,26 @@ struct ContentView: View {
             .navigationDestination(for: AppRoute.self) { route in
                 switch route {
                 case .buyerNew:
-                    BuyerSearchView(condition: .new)
+                    NewBuyerSearchView(
+                        image: $buyerImage,
+                        productName: $buyerProductName,
+                        barcode: $buyerBarcode,
+                        isRecognizing: $buyerIsRecognizing,
+                        ask: $buyerAsk,
+                        onAnswer: applyBuyer,
+                        onRecognize: { photo in purchases.use { startBuyerRecognition(photo) } }
+                    )
 
                 case .buyerUsed:
-                    BuyerSearchView(condition: .used)
+                    BuyerDiscoveryView(
+                        image: $buyerImage,
+                        productName: $buyerProductName,
+                        barcode: $buyerBarcode,
+                        isRecognizing: $buyerIsRecognizing,
+                        ask: $buyerAsk,
+                        onAnswer: applyBuyer,
+                        onRecognize: { photo in purchases.use { startBuyerRecognition(photo) } }
+                    )
 
                 case .result:
                     ResultView(
@@ -239,10 +291,7 @@ struct ContentView: View {
                         evidence: $evidence,
                         candidates: $candidates,
                         isRecognizing: $isRecognizing,
-                        answer: $answer,
-                        ocrText: ocrText,
-                        draftID: draftID,
-                        autoSend: $autoSend,
+                        ask: $ask,
                         onAnswer: apply,
                         onCompare: {
                             let selectedName =
@@ -295,15 +344,12 @@ struct ContentView: View {
             detectedBarcode = saved.barcode
             brand = saved.brand
             modelNumber = saved.modelNumber
-            if let old = saved.answer {
-                answer = old
-                category = old.category
-                confidence = old.confidence
-                evidence = old.evidence
-                candidates = old.candidates
-                recognitionSource = "AIアプリの答え"
-            }
             selectedImage = ListingDraftStore.photo(id: saved.id, index: 0)
+            if saved.productName.isEmpty && selectedImage != nil {
+                // AIアプリを使っている間にこのアプリが閉じられたとき。貼り付けるところから続ける
+                isRecognizing = true
+                ask = AIAsk(ready: true)
+            }
             hasPreviousSearchResult = true
         }
         .preferredColorScheme(.dark)
@@ -353,11 +399,40 @@ struct ContentView: View {
         }
     }
 
-    /// 写真の文字とバーコードを、iPhoneの中だけで読み取る(質問文に添えるため)
+    @MainActor
+    private func startBuyerRecognition(_ photo: UIImage) {
+        buyerImage = photo
+        buyerProductName = ""
+        buyerBarcode = ""
+        buyerIsRecognizing = true
+        let route: AppRoute = buyerCondition == .new ? .buyerNew : .buyerUsed
+        if path.last != route { path.append(route) }
+        Task { await recognizeBuyer(image: photo) }
+    }
+
+    /// 写真の文字とバーコードをiPhoneの中で読み取り、AIアプリに送る準備をする
+    @MainActor
+    private func recognizeBuyer(image: UIImage) async {
+        buyerAsk = AIAsk()
+        let local = await LocalProductRecognizer.recognize(image: image)
+        guard buyerImage === image else { return }
+        buyerBarcode = local.barcode
+        buyerAsk = AIAsk(ocrText: local.text, ready: true, autoSend: true)
+    }
+
+    /// 貼り付けた答えを入れる。nil は「自分で入力する」を押したとき
+    @MainActor
+    private func applyBuyer(_ answer: AIAnswer?) {
+        if let answer { buyerProductName = answer.name }
+        buyerIsRecognizing = false
+    }
+
+    /// 写真の文字とバーコードをiPhoneの中で読み取り、AIアプリに送る準備をする
     @MainActor
     private func recognize(image: UIImage) async {
         let id = draftID
         isRecognizing = true
+
         productName = ""
         detectedBarcode = ""
         recognitionSource = ""
@@ -367,43 +442,40 @@ struct ContentView: View {
         modelNumber = ""
         evidence = []
         candidates = []
-        ocrText = ""
-        answer = nil
+        ask = AIAsk()
 
-        // AIアプリを使っている間にこのアプリが閉じられても、続きから始められるように先に保存する
+        // AIアプリを使っている間にこのアプリが閉じられても続けられるように、先に写真を保存する
         ListingDraftStore.update(id: id, productName: "", barcode: "", brand: "", modelNumber: "")
         ListingDraftStore.savePhotos(id: id, main: image, extras: [])
 
         let local = await LocalProductRecognizer.recognize(image: image)
         guard id == draftID else { return }
         detectedBarcode = local.barcode
-        ocrText = local.text
-        saveDraft()
-        autoSend = true
+        ask = AIAsk(ocrText: local.text, ready: true, autoSend: true)
+    }
+
+    /// 貼り付けた答えを入れる。nil は「自分で入力する」を押したとき
+    @MainActor
+    private func apply(_ answer: AIAnswer?) {
+        if let answer {
+            productName = answer.name
+            brand = answer.brand
+            category = answer.category
+            modelNumber = answer.modelNumber
+            confidence = answer.confidence
+            evidence = answer.evidence
+            candidates = answer.candidates
+            recognitionSource = detectedBarcode.isEmpty ? "AIアプリの答え" : "AIアプリの答え + JAN/EAN"
+            ListingDraftStore.update(
+                id: draftID, productName: productName, barcode: detectedBarcode,
+                brand: brand, modelNumber: modelNumber
+            )
+        } else {
+            recognitionSource = "自分で入力"
+        }
         isRecognizing = false
     }
 
-    /// 貼り付けた答えを画面に入れる
-    @MainActor
-    private func apply(_ new: AIAnswer) {
-        if !new.name.isEmpty { productName = new.name }
-        brand = new.brand
-        modelNumber = new.modelNumber
-        category = new.category
-        confidence = new.confidence
-        evidence = new.evidence
-        candidates = new.candidates
-        recognitionSource = "AIアプリの答え"
-        answer = new
-        saveDraft()
-    }
-
-    private func saveDraft() {
-        ListingDraftStore.update(
-            id: draftID, productName: productName, barcode: detectedBarcode,
-            brand: brand, modelNumber: modelNumber
-        ) { $0.answer = answer }
-    }
 }
 
 struct HomeView: View {
@@ -554,6 +626,685 @@ struct BuyerEntryPanel: View {
     }
 }
 
+struct NewBuyerSearchView: View {
+    @Binding var image: UIImage?
+    @Binding var productName: String
+    @Binding var barcode: String
+    @Binding var isRecognizing: Bool
+    @Binding var ask: AIAsk
+    let onAnswer: (AIAnswer?) -> Void
+    let onRecognize: (UIImage) -> Void
+
+    @State private var selectedPhoto: PhotosPickerItem?
+    @State private var showCamera = false
+    @State private var didOpenCamera = false
+
+    private let gold = Color(red: 255 / 255, green: 214 / 255, blue: 67 / 255)
+    private let silver = Color(red: 226 / 255, green: 237 / 255, blue: 249 / 255)
+
+    private var searchTerm: String {
+        let name = productName.trimmingCharacters(in: .whitespacesAndNewlines)
+        return name.isEmpty ? barcode.trimmingCharacters(in: .whitespacesAndNewlines) : name
+    }
+
+    private var newProductQuery: String {
+        searchTerm.contains("新品") ? searchTerm : searchTerm + " 新品"
+    }
+
+    private var amazonURL: URL {
+        var components = URLComponents(string: "https://www.amazon.co.jp/s")!
+        components.queryItems = [URLQueryItem(name: "k", value: newProductQuery)]
+        return components.url!
+    }
+
+    private var rakutenURL: URL {
+        var components = URLComponents(string: "https://search.rakuten.co.jp/search/mall/")!
+        components.path += newProductQuery + "/"
+        return components.url!
+    }
+
+    var body: some View {
+        ZStack {
+            PremiumAppBackground()
+            ScrollView {
+                VStack(alignment: .leading, spacing: 16) {
+                    Text("NEW / 新品を探す")
+                        .font(.caption.bold()).tracking(2).foregroundStyle(gold)
+                    Text("新品をAmazon・楽天で検索")
+                        .font(.title2.bold()).foregroundStyle(.white)
+                    Text("写真で商品を判定し、各サイトの検索結果を直接開きます")
+                        .font(.subheadline).foregroundStyle(silver)
+
+                    if let image {
+                        Image(uiImage: image).resizable().scaledToFit()
+                            .frame(maxWidth: .infinity).frame(height: 180)
+                            .background(Color.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 14))
+                    } else {
+                        Label("新品を探す商品の写真を撮影", systemImage: "camera.viewfinder")
+                            .font(.headline).foregroundStyle(gold)
+                            .frame(maxWidth: .infinity, minHeight: 130)
+                            .background(Color.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 14))
+                    }
+
+                    HStack(spacing: 10) {
+                        Button { showCamera = true } label: {
+                            Label(image == nil ? "写真を撮る" : "撮り直す", systemImage: "camera.fill")
+                                .frame(maxWidth: .infinity, minHeight: 52)
+                                .background(gold, in: RoundedRectangle(cornerRadius: 12))
+                                .foregroundStyle(.black)
+                        }
+                        PhotosPicker(selection: $selectedPhoto, matching: .images) {
+                            Label("写真を選ぶ", systemImage: "photo.fill")
+                                .frame(maxWidth: .infinity, minHeight: 52)
+                                .background(silver.opacity(0.18), in: RoundedRectangle(cornerRadius: 12))
+                                .foregroundStyle(.white)
+                        }
+                    }
+                    .font(.subheadline.bold()).buttonStyle(.plain)
+
+                    if isRecognizing {
+                        AskAICard(image: image, barcode: barcode, ask: $ask, onAnswer: onAnswer)
+                    }
+
+                    VStack(alignment: .leading, spacing: 12) {
+                        Text("検索する商品名・型番")
+                            .font(.headline).foregroundStyle(.white)
+                        TextField("例：iPad 第8世代 128GB", text: $productName)
+                            .textInputAutocapitalization(.never)
+                            .padding(13)
+                            .background(Color.white.opacity(0.13), in: RoundedRectangle(cornerRadius: 10))
+                        if !barcode.isEmpty {
+                            Text("バーコード：\(barcode)")
+                                .font(.caption).foregroundStyle(silver)
+                        }
+                        Text(searchTerm.isEmpty
+                             ? "判定後、ここに商品名が入ります。手入力もできます。"
+                             : "「\(newProductQuery)」の検索結果が開きます。名前は修正できます。")
+                            .font(.caption).foregroundStyle(silver)
+
+                        searchLink("Amazonで検索結果を見る", source: "Amazon", url: amazonURL, color: gold)
+                        searchLink("楽天市場で検索結果を見る", source: "楽天市場", url: rakutenURL, color: silver)
+                        Text("サイトで検索は実行済みの状態で開きます。価格・新品の状態は各商品ページで確認してください。")
+                            .font(.caption2).foregroundStyle(silver)
+                    }
+                    .padding(15)
+                    .background(Color(red: 63 / 255, green: 55 / 255, blue: 35 / 255),
+                                in: RoundedRectangle(cornerRadius: 16))
+                }
+                .padding(16)
+            }
+        }
+        .navigationTitle("新品を探す")
+        .navigationBarTitleDisplayMode(.inline)
+        .onAppear {
+            if !didOpenCamera && image == nil {
+                didOpenCamera = true
+                showCamera = true
+            }
+        }
+        .onChange(of: selectedPhoto) { item in
+            Task {
+                guard let item,
+                      let data = try? await item.loadTransferable(type: Data.self),
+                      let photo = UIImage(data: data) else { return }
+                selectedPhoto = nil
+                onRecognize(photo)
+            }
+        }
+        .fullScreenCover(isPresented: $showCamera) {
+            CameraPicker(onImage: { photo in
+                showCamera = false
+                onRecognize(photo)
+            }, onCancel: { showCamera = false })
+            .ignoresSafeArea()
+        }
+    }
+
+    private func searchLink(_ label: String, source: String, url: URL, color: Color) -> some View {
+        Link(destination: url) {
+            HStack(spacing: 12) {
+                BuyerSourceMark(source: source)
+                Text(label).font(.headline)
+                Spacer(minLength: 0)
+                Image(systemName: "arrow.up.right")
+            }
+            .padding(12)
+            .background(color, in: RoundedRectangle(cornerRadius: 12))
+            .foregroundStyle(.black)
+        }
+        .buttonStyle(.plain)
+        .disabled(isRecognizing || searchTerm.isEmpty)
+        .opacity(isRecognizing || searchTerm.isEmpty ? 0.5 : 1)
+    }
+}
+
+struct BuyerListing: Identifiable {
+    let source: String
+    let item: YahooPriceItem
+    let url: URL
+
+    var id: String { source + "|" + item.id }
+}
+
+struct BuyerDiscoveryView: View {
+    @Binding var image: UIImage?
+    @Binding var productName: String
+    @Binding var barcode: String
+    @Binding var isRecognizing: Bool
+    @Binding var ask: AIAsk
+    let onAnswer: (AIAnswer?) -> Void
+    let onRecognize: (UIImage) -> Void
+
+    @State private var selectedPhoto: PhotosPickerItem?
+    @State private var showCamera = false
+    @State private var isLoading = false
+    @State private var hasSearched = false
+    @State private var searchGeneration = 0
+    @State private var editedNameSearchTask: Task<Void, Never>?
+    @State private var mercari: YahooPriceResponse?
+    @State private var yahoo: YahooPriceResponse?
+    @State private var rakuma: YahooPriceResponse?
+    @State private var openedCamera = false
+
+    private let gold = Color(red: 255 / 255, green: 214 / 255, blue: 67 / 255)
+    private let silver = Color(red: 226 / 255, green: 237 / 255, blue: 249 / 255)
+
+    private var activeSources: [(String, YahooPriceResponse?)] {
+        [("メルカリ", mercari), ("Yahoo!", yahoo), ("ラクマ", rakuma)]
+    }
+
+    private var uniqueListings: [BuyerListing] {
+        let candidates = activeSources.flatMap { sourceInfo in
+            let (source, response) = sourceInfo
+            return (response?.ok == true ? response?.items ?? [] : []).compactMap { item -> BuyerListing? in
+                guard item.price > 0, let url = URL(string: item.url),
+                      ["http", "https"].contains(url.scheme?.lowercased() ?? ""),
+                      BuyerProductFilter.isMatching(item, query: productName, condition: .used) else { return nil }
+                return BuyerListing(source: source, item: item, url: url)
+            }
+        }.sorted { $0.item.price < $1.item.price }
+
+        var seenURLs = Set<String>()
+        var seenPhotos = Set<String>()
+        var seenTitles = Set<String>()
+        return candidates.filter { listing in
+            let urlKey = (listing.url.host?.lowercased() ?? "") + listing.url.path
+            guard seenURLs.insert(urlKey).inserted else { return false }
+            let photo = listing.item.imageUrl ?? ""
+            if let imageURL = URL(string: photo), let host = imageURL.host, !imageURL.path.isEmpty {
+                let key = "\(listing.source)|\(listing.item.price)|\(host.lowercased())|\(imageURL.path)"
+                guard seenPhotos.insert(key).inserted else { return false }
+            }
+            let name = BuyerProductFilter.normalized(listing.item.name)
+            if name.count >= 8 {
+                let key = "\(listing.source)|\(listing.item.price)|\(name)"
+                guard seenTitles.insert(key).inserted else { return false }
+            }
+            return true
+        }
+    }
+
+    private var listings: [BuyerListing] {
+        let sorted = uniqueListings
+        let reserved = activeSources.flatMap { sourceInfo in
+            let source = sourceInfo.0
+            return Array(sorted.filter { $0.source == source }.prefix(3))
+        }
+        let reservedIDs = Set(reserved.map(\.id))
+        let remainder = sorted.filter { !reservedIDs.contains($0.id) }
+        return (reserved + Array(remainder.prefix(max(0, 20 - reserved.count))))
+            .sorted { $0.item.price < $1.item.price }
+    }
+
+    private func sourceStatus(_ source: String, _ response: YahooPriceResponse?) -> String {
+        guard let response else { return isLoading ? "取得中" : "取得不可" }
+        return response.ok ? "\(uniqueListings.filter { $0.source == source }.count)件" : "取得不可"
+    }
+
+    var body: some View {
+        ZStack {
+            PremiumAppBackground()
+            ScrollView {
+                VStack(alignment: .leading, spacing: 14) {
+                    Text("USED / 中古を探す")
+                        .font(.caption.bold()).tracking(2).foregroundStyle(gold)
+                    Text("中古商品の価格を探す")
+                        .font(.title2.bold()).foregroundStyle(.white)
+                    Text("メルカリ・Yahoo!・ラクマの中古品を比較")
+                        .font(.subheadline).foregroundStyle(silver)
+
+                    if let image {
+                        Image(uiImage: image).resizable().scaledToFit()
+                            .frame(maxWidth: .infinity).frame(height: 140)
+                            .background(Color.white.opacity(0.07))
+                            .clipShape(RoundedRectangle(cornerRadius: 12))
+                    }
+
+                    HStack(spacing: 9) {
+                        Button { showCamera = true } label: {
+                            Label("写真を撮る", systemImage: "camera.fill")
+                                .frame(maxWidth: .infinity, minHeight: 54)
+                                .background(gold, in: RoundedRectangle(cornerRadius: 13))
+                                .foregroundStyle(.black)
+                        }
+                        .buttonStyle(.plain)
+                        PhotosPicker(selection: $selectedPhoto, matching: .images) {
+                            Label("写真を選ぶ", systemImage: "photo.on.rectangle.angled")
+                                .frame(maxWidth: .infinity, minHeight: 54)
+                                .background(silver.opacity(0.16), in: RoundedRectangle(cornerRadius: 13))
+                                .overlay(RoundedRectangle(cornerRadius: 13).stroke(silver.opacity(0.6)))
+                                .foregroundStyle(.white)
+                        }
+                        .buttonStyle(.plain)
+                    }
+                    .font(.subheadline.bold())
+
+                    if isRecognizing {
+                        AskAICard(image: image, barcode: barcode, ask: $ask, onAnswer: onAnswer)
+                    }
+
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text("商品名・型番を確認または入力")
+                            .font(.caption.bold()).foregroundStyle(silver)
+                        TextField("例：iPad 第8世代 128GB", text: $productName)
+                            .textInputAutocapitalization(.never)
+                            .padding(12)
+                            .background(Color.white.opacity(0.13))
+                            .clipShape(RoundedRectangle(cornerRadius: 9))
+                        if !barcode.isEmpty {
+                            Text("バーコード：\(barcode)")
+                                .font(.caption).foregroundStyle(silver)
+                        }
+                        Text("商品名を直すと自動で再検索します")
+                            .font(.caption).foregroundStyle(silver)
+                    }
+                    .padding(14)
+                    .background(Color(red: 63 / 255, green: 55 / 255, blue: 35 / 255))
+                    .overlay(RoundedRectangle(cornerRadius: 14).stroke(gold.opacity(0.65), lineWidth: 1))
+                    .clipShape(RoundedRectangle(cornerRadius: 14))
+
+                    if isLoading { ProgressView("販売中の商品を探しています…").tint(gold) }
+                    if hasSearched {
+                        HStack {
+                            Text("安い順の購入候補").font(.headline)
+                            Spacer()
+                            Text("\(listings.count)件 / 最大20件")
+                                .font(.caption.bold()).foregroundStyle(gold)
+                        }
+                        Text("各サイトの一致する商品を最大3件ずつ含めて価格順に表示。送料・状態はリンク先で確認してください。")
+                            .font(.caption).foregroundStyle(silver)
+                        Text(activeSources.map { "\($0.0) \(sourceStatus($0.0, $0.1))" }.joined(separator: " ・ "))
+                            .font(.caption.bold()).foregroundStyle(silver)
+                        if listings.isEmpty {
+                            Text("本体に一致する商品が見つかりませんでした。商品名や型番を直して再検索してください。")
+                                .font(.subheadline).foregroundStyle(silver)
+                                .padding(14).background(Color.white.opacity(0.08))
+                                .clipShape(RoundedRectangle(cornerRadius: 10))
+                        }
+                        ForEach(listings.indices, id: \.self) { index in
+                            let listing = listings[index]
+                            Link(destination: listing.url) {
+                                HStack(spacing: 10) {
+                                    Text("\(index + 1)")
+                                        .font(.headline.bold()).foregroundStyle(gold)
+                                        .frame(width: 28)
+                                    if let imageURL = listing.item.imageUrl.flatMap({ URL(string: $0) }),
+                                       ["http", "https"].contains(imageURL.scheme?.lowercased() ?? "") {
+                                        AsyncImage(url: imageURL) { photo in
+                                            photo.resizable().scaledToFill()
+                                        } placeholder: {
+                                            Image(systemName: "shippingbox.fill").foregroundStyle(silver)
+                                        }
+                                        .frame(width: 58, height: 58)
+                                        .clipShape(RoundedRectangle(cornerRadius: 8))
+                                    }
+                                    VStack(alignment: .leading, spacing: 5) {
+                                        Text(listing.item.name).font(.subheadline.bold())
+                                            .foregroundStyle(.white).lineLimit(2)
+                                        if listing.item.name.contains("ジャンク") {
+                                            Text("ジャンク品・動作状態を要確認")
+                                                .font(.caption2.bold()).foregroundStyle(.orange)
+                                        }
+                                        if let condition = listing.item.condition, !condition.isEmpty {
+                                            Text(condition).font(.caption2).foregroundStyle(silver)
+                                        }
+                                        Text("\(listing.item.price.formatted())円")
+                                            .font(.title3.bold()).foregroundStyle(gold)
+                                    }
+                                    Spacer(minLength: 2)
+                                    VStack(spacing: 5) {
+                                        BuyerSourceMark(source: listing.source)
+                                            .frame(width: 35, height: 35)
+                                        Text(listing.source).font(.system(size: 9)).lineLimit(1)
+                                        Image(systemName: "arrow.up.right").font(.caption)
+                                    }
+                                    .foregroundStyle(.white)
+                                    .frame(width: 54)
+                                }
+                                .padding(12)
+                                .background(Color(red: 43 / 255, green: 49 / 255, blue: 55 / 255))
+                                .overlay(RoundedRectangle(cornerRadius: 12).stroke(silver.opacity(0.28), lineWidth: 1))
+                                .clipShape(RoundedRectangle(cornerRadius: 12))
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                }
+                .padding(16)
+            }
+        }
+        .navigationTitle("買いたい商品を探す")
+        .navigationBarTitleDisplayMode(.inline)
+        .onAppear {
+            if !openedCamera && image == nil {
+                openedCamera = true
+                showCamera = true
+            } else if !isRecognizing && !productName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !hasSearched {
+                Task { await loadListings() }
+            }
+        }
+        .onChange(of: isRecognizing) { nowRecognizing in
+            if !nowRecognizing && !productName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                Task { await loadListings() }
+            }
+        }
+        .onChange(of: productName) { editedName in
+            editedNameSearchTask?.cancel()
+            searchGeneration += 1
+            isLoading = false
+            hasSearched = false
+            let query = editedName.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !isRecognizing, !query.isEmpty else { return }
+            editedNameSearchTask = Task { @MainActor in
+                try? await Task.sleep(nanoseconds: 700_000_000)
+                guard !Task.isCancelled,
+                      productName.trimmingCharacters(in: .whitespacesAndNewlines) == query else { return }
+                await loadListings()
+            }
+        }
+        .onChange(of: selectedPhoto) { newItem in
+            Task {
+                guard let newItem,
+                      let data = try? await newItem.loadTransferable(type: Data.self),
+                      let photo = UIImage(data: data) else { return }
+                selectedPhoto = nil
+                resetForNewPhoto()
+                onRecognize(photo)
+            }
+        }
+        .fullScreenCover(isPresented: $showCamera) {
+            CameraPicker(onImage: { photo in
+                showCamera = false
+                resetForNewPhoto()
+                onRecognize(photo)
+            }, onCancel: { showCamera = false })
+            .ignoresSafeArea()
+        }
+    }
+
+    @MainActor
+    private func resetForNewPhoto() {
+        editedNameSearchTask?.cancel()
+        searchGeneration += 1
+        isLoading = false
+        hasSearched = false
+        mercari = nil
+        yahoo = nil
+        rakuma = nil
+    }
+
+    @MainActor
+    private func loadListings() async {
+        let query = productName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !query.isEmpty, !isRecognizing, !isLoading else { return }
+        searchGeneration += 1
+        let generation = searchGeneration
+        isLoading = true
+        hasSearched = false
+        mercari = nil
+        yahoo = nil
+        rakuma = nil
+        async let mercariResult = MercariPriceAPI.fetch(productName: query)
+        async let yahooResult = YahooPriceAPI.fetch(productName: query, barcode: barcode)
+        async let rakumaResult = RakumaPriceAPI.fetch(productName: query)
+        let results = await (mercariResult, yahooResult, rakumaResult)
+        guard generation == searchGeneration else { return }
+        mercari = results.0
+        yahoo = results.1
+        rakuma = results.2
+        isLoading = false
+        hasSearched = true
+    }
+}
+
+// Only products that match the recognized model are allowed into the price list.
+// Ambiguous accessory and broken/parts listings are hidden rather than presented as cheap units.
+enum BuyerProductFilter {
+    static func normalized(_ value: String) -> String {
+        value.folding(options: [.widthInsensitive, .caseInsensitive], locale: Locale(identifier: "ja_JP"))
+            .lowercased().unicodeScalars.filter { CharacterSet.alphanumerics.contains($0) }
+            .map(String.init).joined()
+    }
+
+    private static func folded(_ value: String) -> String {
+        value.folding(options: [.widthInsensitive, .caseInsensitive], locale: Locale(identifier: "ja_JP")).lowercased()
+    }
+
+    private static let excludedWords = ["ケース", "カバー", "フィルム", "保護シート", "ガラス", "充電器", "充電ケーブル", "バッテリー", "空箱", "箱のみ", "本体なし", "付属品のみ", "部品取り", "ジャンク", "故障", "訳あり", "破損", "画面割れ", "スタンド", "ホルダー", "ダミー", "互換", "用アクセサリー", "for ipad", "for iphone", "セット販売", "まとめ売り"]
+
+    /// True when the title/condition looks like an accessory, junk or bundle listing.
+    static func isAccessoryOrJunk(_ item: YahooPriceItem) -> Bool {
+        let title = folded(item.name)
+        let state = folded(item.condition ?? "")
+        return excludedWords.contains(where: { title.contains($0) || state.contains($0) })
+    }
+
+    /// Used for market-price statistics on the selling side: no accessory/junk
+    /// listing, and the title must match the searched product name/model.
+    static func isLikelyMainUnit(_ item: YahooPriceItem, query: String) -> Bool {
+        guard item.price > 0, !isAccessoryOrJunk(item) else { return false }
+        return titleMatches(folded(item.name), queryText: folded(query))
+    }
+
+    static func isMatching(_ item: YahooPriceItem, query: String, condition: BuyerCondition) -> Bool {
+        let title = folded(item.name)
+        let state = folded(item.condition ?? "")
+        let queryText = folded(query)
+        guard !isAccessoryOrJunk(item) else { return false }
+        if condition == .new {
+            guard !["中古", "used", "開封済", "整備済", "再生品", "リファービッシュ"].contains(where: { title.contains($0) || state.contains($0) }) else { return false }
+        } else {
+            guard !["新品未使用", "新品・未使用", "未開封", "brand new"].contains(where: { state.contains($0) }) else { return false }
+        }
+        return titleMatches(title, queryText: queryText)
+    }
+
+    private static func titleMatches(_ title: String, queryText: String) -> Bool {
+        let compactTitle = normalized(title)
+        let compactQuery = normalized(queryText)
+        // Distinct model codes and storage capacity must match exactly when supplied.
+        let pattern = #"[a-z]+[- ]?\d+[a-z0-9-]*|\d+(?:gb|tb)|第\d+世代"#
+        if let regex = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]) {
+            let range = NSRange(queryText.startIndex..., in: queryText)
+            for match in regex.matches(in: queryText, range: range) {
+                guard let swiftRange = Range(match.range, in: queryText) else { continue }
+                let token = normalized(String(queryText[swiftRange]))
+                if token.count >= 3 && !compactTitle.contains(token) { return false }
+            }
+        }
+        let words = queryText.split(whereSeparator: { $0.isWhitespace || $0.isPunctuation })
+            .map { normalized(String($0)) }.filter { $0.count >= 3 && !$0.allSatisfy(\.isNumber) }
+        guard !words.isEmpty || !compactQuery.isEmpty else { return false }
+        return words.isEmpty ? compactTitle.contains(compactQuery) : words.contains { compactTitle.contains($0) }
+    }
+}
+
+/// Shared market-price search for the selling-side comparison screen.
+///
+/// - All candidate queries for one marketplace run in parallel.
+/// - Each result is cleaned (accessory/junk/non-matching titles and extreme
+///   low prices removed) and its statistics are recalculated from what remains.
+/// - The adopted result follows query priority (brand+model first), not the
+///   largest hit count, so broad queries full of cases/accessories do not win.
+enum MarketPriceSearch {
+    struct Outcome: Sendable {
+        let response: YahooPriceResponse?
+        let errorMessage: String?
+    }
+
+    /// A query is adopted when at least this many listings survive cleaning.
+    private static let minimumListings = 3
+    /// Listings cheaper than this share of the median are treated as non-body items.
+    private static let lowPriceRatio = 0.3
+
+    private static let logger = Logger(
+        subsystem: "com.shu39a.pashasatei",
+        category: "PriceSearch"
+    )
+
+    static func search(
+        source: String,
+        queries: [String],
+        fetch: @escaping @Sendable (String) async -> YahooPriceResponse?
+    ) async -> Outcome {
+        guard !queries.isEmpty else {
+            return Outcome(response: nil, errorMessage: nil)
+        }
+
+        let started = Date()
+        var responses = await fetchAll(source: source, queries: queries, fetch: fetch)
+
+        // Every request failed (often a cold Cloud Run start): retry the top query once.
+        // A successful "0 items" answer is a real answer and is not retried.
+        if !responses.contains(where: { $0?.ok == true }),
+           !Task.isCancelled {
+            try? await Task.sleep(nanoseconds: 500_000_000)
+            let retryStarted = Date()
+            responses[0] = await fetch(queries[0])
+            logRequest(source: source, index: 0, started: retryStarted, response: responses[0], retry: true)
+        }
+
+        var cleaned: [(index: Int, response: YahooPriceResponse)] = []
+        for (index, response) in responses.enumerated() {
+            guard let response, response.ok else { continue }
+            cleaned.append((index, refined(response, query: queries[index])))
+        }
+
+        let adopted =
+            cleaned.first { $0.response.count >= minimumListings }
+            ?? cleaned.max { lhs, rhs in
+                // Most listings wins; on a tie keep the higher-priority query.
+                lhs.response.count == rhs.response.count
+                    ? lhs.index > rhs.index
+                    : lhs.response.count < rhs.response.count
+            }
+
+        let totalMs = Int(Date().timeIntervalSince(started) * 1000)
+        logger.info("\(source, privacy: .public) adopted=q\(adopted?.index ?? -1) count=\(adopted?.response.count ?? 0) total=\(totalMs)ms")
+
+        if let adopted {
+            return Outcome(response: adopted.response, errorMessage: nil)
+        }
+
+        let serverError = responses
+            .compactMap { $0?.error?.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .first { !$0.isEmpty }
+        return Outcome(response: nil, errorMessage: serverError)
+    }
+
+    private static func fetchAll(
+        source: String,
+        queries: [String],
+        fetch: @escaping @Sendable (String) async -> YahooPriceResponse?
+    ) async -> [YahooPriceResponse?] {
+        await withTaskGroup(of: (Int, YahooPriceResponse?).self) { group in
+            for (index, query) in queries.enumerated() {
+                group.addTask {
+                    let started = Date()
+                    let response = await fetch(query)
+                    logRequest(source: source, index: index, started: started, response: response, retry: false)
+                    return (index, response)
+                }
+            }
+
+            var results = [YahooPriceResponse?](repeating: nil, count: queries.count)
+            for await (index, response) in group {
+                results[index] = response
+            }
+            return results
+        }
+    }
+
+    private static func logRequest(
+        source: String,
+        index: Int,
+        started: Date,
+        response: YahooPriceResponse?,
+        retry: Bool
+    ) {
+        let ms = Int(Date().timeIntervalSince(started) * 1000)
+        let status: String
+        if let response {
+            status = response.ok ? "ok" : "ng"
+        } else {
+            status = "failed"
+        }
+        logger.info("\(source, privacy: .public) q\(index)\(retry ? " retry" : "", privacy: .public) \(ms)ms \(status, privacy: .public) count=\(response?.count ?? 0) items=\(response?.items.count ?? 0)")
+    }
+
+    /// Removes non-body listings and recalculates count/min/median/max.
+    static func refined(_ response: YahooPriceResponse, query: String) -> YahooPriceResponse {
+        // The server sent statistics without listings, so there is nothing to check.
+        guard !response.items.isEmpty else {
+            return response
+        }
+
+        let strict = response.items.filter {
+            BuyerProductFilter.isLikelyMainUnit($0, query: query)
+        }
+
+        // Titles can be written differently from the query (e.g. katakana vs.
+        // English), so when nothing matches by name, fall back to removing only
+        // accessory/junk listings and let the low-price check do the rest.
+        let matched = strict.isEmpty
+            ? response.items.filter {
+                $0.price > 0 && !BuyerProductFilter.isAccessoryOrJunk($0)
+            }
+            : strict
+
+        let kept: [YahooPriceItem]
+        if matched.isEmpty {
+            kept = []
+        } else {
+            let floorPrice = Int(Double(median(matched.map(\.price))) * lowPriceRatio)
+            kept = matched.filter { $0.price >= floorPrice }
+        }
+
+        let prices = kept.map(\.price).sorted()
+        return YahooPriceResponse(
+            ok: true,
+            source: response.source,
+            query: response.query,
+            count: kept.count,
+            minPrice: prices.first ?? 0,
+            medianPrice: median(prices),
+            maxPrice: prices.last ?? 0,
+            items: kept,
+            error: nil
+        )
+    }
+
+    static func median(_ values: [Int]) -> Int {
+        guard !values.isEmpty else { return 0 }
+        let sorted = values.sorted()
+        let middle = sorted.count / 2
+        if sorted.count % 2 == 1 {
+            return sorted[middle]
+        }
+        return Int((Double(sorted[middle - 1] + sorted[middle]) / 2).rounded())
+    }
+}
+
 struct BuyerSourceMark: View {
     let source: String
 
@@ -563,8 +1314,10 @@ struct BuyerSourceMark: View {
             case "メルカリ": MercariLocalMark()
             case "Yahoo!": YahooFleamarketLocalMark()
             case "ラクマ": RakumaLocalMark()
-            case "Amazon": siteText("Amazon", color: .black)
-            default: siteText("楽天", color: .red)
+            case "Amazon":
+                remoteSiteIcon("www.amazon.co.jp", fallback: "Amazon", color: .black)
+            default:
+                remoteSiteIcon("www.rakuten.co.jp", fallback: "楽天", color: .red)
             }
         }
         .frame(width: 35, height: 35)
@@ -572,8 +1325,13 @@ struct BuyerSourceMark: View {
         .accessibilityLabel(source)
     }
 
-    private func siteText(_ text: String, color: Color) -> some View {
-        Text(text).font(.system(size: 8, weight: .bold)).foregroundStyle(color)
+    private func remoteSiteIcon(_ domain: String, fallback: String, color: Color) -> some View {
+        let iconURL = URL(string: "https://www.google.com/s2/favicons?domain=\(domain)&sz=64")!
+        return AsyncImage(url: iconURL) { image in
+            image.resizable().scaledToFit().padding(5)
+        } placeholder: {
+            Text(fallback).font(.system(size: 8, weight: .bold)).foregroundStyle(color)
+        }
     }
 }
 
@@ -608,7 +1366,7 @@ struct HomeHeroSection: View {
                 Text("写真から、売れる相場へ。")
                     .font(.system(size: compact ? 21 : 25, weight: .bold))
                     .foregroundStyle(.white)
-                Text("写真をAIアプリに見せて、どこで売ると得かを比べます")
+                Text("写真1枚で、どこで売ると一番得かが分かります")
                     .font(.system(size: compact ? 11 : 12))
                     .foregroundStyle(.white.opacity(0.76))
             }
@@ -670,7 +1428,7 @@ struct HomeGuideButton: View {
                     .font(.headline)
 
                     Text(
-                        "はじめての方はこちら"
+                        "正確に判定するためのポイントを見る"
                     )
                     .font(.caption)
                     .foregroundStyle(.secondary)
@@ -1406,58 +2164,72 @@ struct UsageGuideView: View {
                     ) {
                         GuideSection(
                             number: "1",
-                            title: "用意するもの",
+                            title: "売りたい商品を調べる",
                             text:
-                                "ChatGPTやGeminiなど、写真を送れるAIアプリを、iPhoneに1つ入れてください。無料で使える範囲で大丈夫です。このアプリが写真を勝手にどこかへ送ることはありません。"
+                                "トップの大きな「写真を撮る」で商品を撮影します。保存済みの画像なら「写真を選ぶ」を使います。そのあとAIアプリの一覧が出るので、ChatGPTやGeminiなどを選んで送信します。答えをコピーしてこのアプリに戻り、「ペースト」を押すと、商品名が入ります。商品確認画面で商品名や型番を直し、「販売先の価格比較」に進んでください。"
                         )
 
                         GuideSection(
                             number: "2",
-                            title: "商品の写真を撮る",
+                            title: "写真とバーコードのコツ",
                             text:
-                                "トップの「写真を撮る」を押します。前に撮った写真なら「写真を選ぶ」です。明るい場所で、商品だけを大きく写してください。型番やロゴが写っていると、当たりやすくなります。"
+                                "明るい場所で商品全体を大きく写し、背景の別商品やケースを避けてください。正面で分からないときは背面・側面・型番ラベルを撮り直します。バーコードがあれば、コードが読める写真も役立ちます。"
                         )
 
                         GuideSection(
                             number: "3",
-                            title: "写真をAIに送る",
+                            title: "商品確認と近い候補",
                             text:
-                                "写真を撮ると、送り先の一覧が自動で出ます。AIアプリを選んで、そのまま送信します。写真の下に質問文が付いているので、文字を入れる必要はありません。一覧にAIアプリがないときは「うまく送れないとき」を開いてください。"
+                                "AIが示す商品名は必ず確認し、違えば入力欄で修正してください。「近い候補から選ぶ」に正しい商品があれば選択できます。候補の「確認」は検索ページを開きます。型番や容量まで入れると絞り込みやすくなります。"
                         )
 
                         GuideSection(
                             number: "4",
-                            title: "答えを貼り付ける",
+                            title: "どこで売ると得かを比較",
                             text:
-                                "AIの答えを全部コピーして、パシャ査定に戻り、「ペースト」のボタンを押します。商品名と値段が自動で入ります。違うところは自分で直せます。"
+                                "一番上のカードで、メルカリ・Yahoo!フリマ・楽天ラクマの手取り（売値から手数料と送料を引いた金額）を比べられます。「早く売る」「相場なみ」「自分で決める」と、送る大きさを選んでください。その下では、メルカリ、Yahoo!ショッピング、楽天ラクマの販売中の商品と価格を確認できます。最安値だけで決めず、中央値と商品の状態を見比べてください。候補が少ないときは商品名・型番を見直し、必要なら撮り直してください。表示した商品は各サイトのリンク先で詳細を確認できます。"
                         )
 
                         GuideSection(
                             number: "5",
-                            title: "どこで売ると得かを比べる",
+                            title: "写真と文章を整えて出品",
                             text:
-                                "答えを貼り付けると、すぐ下に、メルカリ・Yahoo!フリマ・楽天ラクマの手取り(売値から手数料と送料を引いた金額)と、一番得な売り先が出ます。AIの答えは間違っていることもあるので、下の「実際の値段を見る」ボタンで確かめてください。"
+                                "価格比較画面の「写真と文章を整えて出品」で、正面・裏面・側面・型番・傷・付属品を確認します。「写真を追加」「撮影して追加」で出品写真を用意し、「写真アプリに保存」で保存できます。商品名と編集した出品文をそれぞれコピーし、メルカリ、Yahoo!フリマ、楽天ラクマの出品先を開いて貼り付けてください。文章・価格・追加写真はこのiPhoneに自動保存されます。"
                         )
 
                         GuideSection(
                             number: "6",
-                            title: "写真と文章を整えて出品",
+                            title: "新品を買いたい場合",
                             text:
-                                "「出品の準備・近くの買取店」を押すと、出品用の写真と文章を用意できます。文章、価格、追加の写真は、このiPhoneに自動で保存されます。"
+                                "トップの「買いたい商品を見つける」から「新品」を押すと、専用の撮影画面が開きます。撮影または写真選択のあと、判定された「検索する商品名・型番」を確認・修正し、「Amazonで検索結果を見る」または「楽天市場で検索結果を見る」を押してください。商品名で検索済みのページが開きます。価格や新品の状態は各サイトで確認してください。"
                         )
 
                         GuideSection(
                             number: "7",
-                            title: "買いたいとき",
+                            title: "中古を買いたい場合",
                             text:
-                                "トップの「新品」か「中古」を押し、商品名を入れてサイトのボタンを押すと、検索した状態で開きます。名前が分からないときは、写真をAIに見せて聞けます。"
+                                "トップの「中古」から専用の撮影画面を開きます。写真から判定した商品名を直すと、メルカリ・Yahoo!・ラクマを自動で再検索します。一覧は安い順で、各サイトの商品を含めて最大20件です。商品本体に合うものを優先しますが、状態や送料、付属品は商品を押して販売サイトで必ず確認してください。"
                         )
 
                         GuideSection(
                             number: "8",
                             title: "前の結果を開く",
                             text:
-                                "トップの「前の結果を見る」で、直前の商品を開けます。AIアプリを使っている間にこのアプリが閉じても、ここから続けられます。"
+                                "トップに「前の結果を見る」が表示されている場合は、直前の判定結果を開けます。出品用の下書きもこのiPhoneに保存されます。別の商品を調べるときは新しく撮影してください。"
+                        )
+
+                        GuideSection(
+                            number: "9",
+                            title: "撮影時のチェック",
+                            bullets: [
+                                "明るい場所で撮影する",
+                                "商品を画面の中央に置く",
+                                "商品全体を写す",
+                                "型番・ロゴが読めるようにする",
+                                "ケースや付属品をできるだけ外す",
+                                "背景に別の商品を置かない",
+                                "ぼやけた写真や暗い写真は避ける"
+                            ]
                         )
 
                         VStack(
@@ -1473,7 +2245,7 @@ struct UsageGuideView: View {
                             .foregroundStyle(green)
 
                             Text(
-                                "AIの答えや値段は参考情報です。商品の状態、付属品、カラー、容量、販売時期などによって実際の販売価格は異なります。出品前に商品名・型番・状態をご自身でも確認してください。"
+                                "AI判定や各販売サイトの検索結果は参考情報です。商品の状態、付属品、カラー、容量、販売時期などによって実際の販売価格は異なります。出品前に商品名・型番・状態をご自身でも確認してください。"
                             )
                             .font(.subheadline)
                             .foregroundStyle(.secondary)
@@ -1696,16 +2468,10 @@ struct ResultView: View {
     @Binding var evidence: [String]
     @Binding var candidates: [String]
     @Binding var isRecognizing: Bool
-    @Binding var answer: AIAnswer?
-    let ocrText: String
-    let draftID: String
-    @Binding var autoSend: Bool
-    let onAnswer: (AIAnswer) -> Void
+    @Binding var ask: AIAsk
+    let onAnswer: (AIAnswer?) -> Void
 
     let onCompare: () -> Void
-
-    @State private var salePrices: [String: String] = [:]
-    @State private var shippingCosts: [String: String] = [:]
 
     @State private var originalProductName = ""
     @State private var originalBarcode = ""
@@ -1715,7 +2481,6 @@ struct ResultView: View {
     @State private var originalCategory = ""
     @State private var originalModelNumber = ""
     @State private var originalEvidence: [String] = []
-    @State private var originalAnswer: AIAnswer?
     @State private var hasCapturedOriginal = false
 
     private let green = Color(
@@ -1728,10 +2493,8 @@ struct ResultView: View {
         ZStack {
             PremiumAppBackground()
 
-            ScrollViewReader { proxy in
             ScrollView {
                 VStack(spacing: 18) {
-                    Color.clear.frame(height: 0).id("top")
 
                     if let image {
                         Image(uiImage: image)
@@ -1752,15 +2515,7 @@ struct ResultView: View {
                     .frame(maxWidth: .infinity, alignment: .leading)
 
                     if isRecognizing {
-                        HStack(spacing: 8) {
-                            ProgressView().tint(green)
-                            Text("写真を準備しています…").font(.subheadline)
-                        }
-                        .padding(.vertical, 12)
-                    } else if answer == nil {
-                        askCard
-                    } else {
-                        resultCards
+                        AskAICard(image: image, barcode: detectedBarcode, ask: $ask, onAnswer: onAnswer)
                     }
 
                     VStack(
@@ -1771,7 +2526,7 @@ struct ResultView: View {
                             Image(systemName: "sparkles")
                                 .foregroundStyle(green)
 
-                            Text("商品名")
+                            Text("AIの商品判定")
                                 .font(.headline)
                                 .foregroundStyle(Color(red: 255 / 255, green: 214 / 255, blue: 67 / 255))
 
@@ -1803,7 +2558,7 @@ struct ResultView: View {
                             )
                         )
 
-                        Text(answer == nil ? "分かっているときは、AIに聞かずに自分で入れても使えます。" : "違うときは、ここを押して直せます。")
+                        Text("認識が違う場合は商品名を直接修正できます。")
                             .font(.caption)
                             .foregroundStyle(.secondary)
                     }
@@ -1817,6 +2572,15 @@ struct ResultView: View {
                     )
                     .overlay(RoundedRectangle(cornerRadius: 18).stroke(Color(red: 255 / 255, green: 214 / 255, blue: 67 / 255).opacity(0.6), lineWidth: 1))
                     .clipShape(RoundedRectangle(cornerRadius: 18))
+
+                    InfoCard(
+                        title: "認識方法",
+                        value:
+                            recognitionSource.isEmpty
+                            ? (isRecognizing ? "AIの答えを待っています" : "前の結果")
+                            : recognitionSource,
+                        icon: "sparkles"
+                    )
 
                     if !brand.isEmpty {
                         InfoCard(
@@ -1930,15 +2694,10 @@ struct ResultView: View {
                         }
                     }
 
-                    if !isRecognizing && answer == nil
-                        && !productName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                        resultCards
-                    }
-
                     Button(action: onCompare) {
                         Label(
-                            "出品の準備・近くの買取店",
-                            systemImage: "shippingbox.fill"
+                            "販売先の価格比較",
+                            systemImage: "chart.bar.fill"
                         )
                         .font(.headline)
                         .frame(maxWidth: .infinity)
@@ -1978,29 +2737,17 @@ struct ResultView: View {
                         ? 0.55
                         : 1.0
                     )
-
-                    if !isRecognizing && answer != nil {
-                        askCard
-                    }
                 }
                 .padding(16)
-            }
-            .onChange(of: answer) { _ in withAnimation { proxy.scrollTo("top", anchor: .top) } }
             }
         }
         .navigationTitle("商品確認")
         .navigationBarTitleDisplayMode(.inline)
         .onAppear {
-            if let saved = ListingDraftStore.load(draftID) {
-                salePrices = saved.salePrices
-                shippingCosts = saved.shippingCosts
-            }
             if !isRecognizing {
                 captureOriginalIfNeeded()
             }
         }
-        .onChange(of: salePrices) { _ in savePriceFields() }
-        .onChange(of: shippingCosts) { _ in savePriceFields() }
         .onChange(of: isRecognizing) { newValue in
             if !newValue {
                 captureOriginalIfNeeded()
@@ -2008,45 +2755,8 @@ struct ResultView: View {
         }
     }
 
-    /// 答えを貼り付けたらすぐ出す、値段の比較
-    @ViewBuilder
-    private var resultCards: some View {
-        if let answer, answer.prices.hasUsed, !answer.name.isEmpty, answer.name != productName {
-            Text("この値段は「\(answer.name)」のものです。商品が違うときは、下の「もう一度AIに聞く」を使ってください。")
-                .font(.subheadline.bold())
-                .foregroundStyle(.orange)
-                .fixedSize(horizontal: false, vertical: true)
-        }
-        NetProfitCard(prices: answer?.prices, salePrices: $salePrices, shippingCosts: $shippingCosts)
-        AIPriceCard(prices: answer?.prices, query: productName)
-    }
-
-    private func savePriceFields() {
-        guard let saved = ListingDraftStore.load(draftID),
-              saved.salePrices != salePrices || saved.shippingCosts != shippingCosts else { return }
-        ListingDraftStore.update(
-            id: draftID, productName: productName, barcode: detectedBarcode,
-            brand: brand, modelNumber: modelNumber
-        ) { draft in
-            draft.salePrices = salePrices
-            draft.shippingCosts = shippingCosts
-        }
-    }
-
-    private var askCard: some View {
-        AskAICard(
-            image: image, productName: productName, barcode: detectedBarcode,
-            ocrText: ocrText, hasAnswer: answer != nil, autoSend: $autoSend
-        ) { new in
-            onAnswer(new)
-            // 新しい答えを「元の答え」として覚え直す
-            hasCapturedOriginal = false
-            captureOriginalIfNeeded()
-        }
-    }
-
     private func captureOriginalIfNeeded() {
-        guard !hasCapturedOriginal, answer != nil,
+        guard !hasCapturedOriginal,
               !productName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         else {
             return
@@ -2060,7 +2770,6 @@ struct ResultView: View {
         originalCategory = category
         originalModelNumber = modelNumber
         originalEvidence = evidence
-        originalAnswer = answer
         hasCapturedOriginal = true
     }
 
@@ -2074,8 +2783,6 @@ struct ResultView: View {
         category = ""
         modelNumber = ""
         evidence = []
-        // 値段は元の商品のものなので使わない
-        answer?.prices = AIPrices()
     }
 
     private func restoreOriginal() {
@@ -2089,7 +2796,6 @@ struct ResultView: View {
         category = originalCategory
         modelNumber = originalModelNumber
         evidence = originalEvidence
-        answer = originalAnswer
     }
 
     private func openGoogleSearch(_ text: String) {
@@ -2289,6 +2995,21 @@ struct CompareView: View {
     let modelNumber: String
     let draftID: String
 
+    @State private var salePrices: [String: String] = [:]
+    @State private var shippingCosts: [String: String] = [:]
+
+    @State private var mercariPrice: YahooPriceResponse?
+    @State private var isLoadingMercari = false
+    @State private var mercariError = ""
+
+    @State private var yahooPrice: YahooPriceResponse?
+    @State private var isLoadingYahoo = false
+    @State private var yahooError = ""
+
+    @State private var rakumaPrice: YahooPriceResponse?
+    @State private var isLoadingRakuma = false
+    @State private var rakumaError = ""
+
     @StateObject
     private var nearbyStoreLocator =
         NearbyBuybackStoreLocator()
@@ -2339,6 +3060,69 @@ struct CompareView: View {
                                 .foregroundStyle(.secondary)
                         }
                     }
+
+                    NetProfitCard(
+                        mercari: mercariPrice,
+                        rakuma: rakumaPrice,
+                        isLoading: isLoadingMercari || isLoadingRakuma
+                            || (mercariPrice == nil && mercariError.isEmpty
+                                && rakumaPrice == nil && rakumaError.isEmpty),
+                        salePrices: $salePrices,
+                        shippingCosts: $shippingCosts
+                    )
+
+                    Text("販売中の相場を比べる")
+                        .font(.headline)
+                        .foregroundStyle(Color(red: 226 / 255, green: 237 / 255, blue: 249 / 255))
+                        .frame(maxWidth: .infinity, alignment: .leading)
+
+                    Text("ケース・付属品・ジャンク、商品名が合わない出品、極端に安い出品を除いて計算しています")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+
+                    UsedPriceCard(
+                        title: "メルカリ 現在出品中相場",
+                        countLabel: "現在出品中",
+                        emptyMessage: "この商品はメルカリの現在出品中の商品で該当商品が見つかりませんでした。",
+                        data: mercariPrice,
+                        isLoading: isLoadingMercari,
+                        errorText: mercariError,
+                        onRetry: {
+                            Task {
+                                await loadMercariPrice()
+                            }
+                        }
+                    )
+
+                    UsedPriceCard(
+                        title: "Yahoo!ショッピング お店の中古価格",
+                        countLabel: "中古",
+                        emptyMessage: "この商品はYahoo!ショッピングの中古検索で該当商品が見つかりませんでした。",
+                        data: yahooPrice,
+                        isLoading: isLoadingYahoo,
+                        errorText: yahooError,
+                        onRetry: {
+                            Task {
+                                await loadYahooPrice()
+                            }
+                        }
+                    )
+
+                    UsedPriceCard(
+                        title: "楽天ラクマ 現在出品中相場",
+                        countLabel: "現在出品中",
+                        emptyMessage: "この商品は楽天ラクマの現在出品中の商品で該当商品が見つかりませんでした。",
+                        data: rakumaPrice,
+                        isLoading: isLoadingRakuma,
+                        errorText: rakumaError,
+                        onRetry: {
+                            Task {
+                                await loadRakumaPrice()
+                            }
+                        }
+                    )
+
 
                     VStack(
                         alignment: .leading,
@@ -2396,8 +3180,41 @@ struct CompareView: View {
                 .padding(16)
             }
         }
-        .navigationTitle("出品の準備")
+        .navigationTitle("販売先比較")
         .navigationBarTitleDisplayMode(.inline)
+        .onAppear {
+            if let saved = ListingDraftStore.load(draftID) {
+                salePrices = saved.salePrices
+                shippingCosts = saved.shippingCosts
+            }
+            persistPriceFields()
+        }
+        .onChange(of: salePrices) { _ in persistPriceFields() }
+        .onChange(of: shippingCosts) { _ in persistPriceFields() }
+        .task(id: productName) {
+            // Start all three marketplaces together. Each card updates as soon
+            // as its own result arrives, so a slow Rakuma response no longer
+            // delays Mercari/Yahoo and is no longer delayed by them.
+            async let mercariTask: Void = loadMercariPrice()
+            async let yahooTask: Void = loadYahooPrice()
+            async let rakumaTask: Void = loadRakumaPrice()
+
+            _ = await (
+                mercariTask,
+                yahooTask,
+                rakumaTask
+            )
+        }
+    }
+
+    private func persistPriceFields() {
+        ListingDraftStore.update(
+            id: draftID, productName: productName, barcode: barcode,
+            brand: brand, modelNumber: modelNumber
+        ) { draft in
+            draft.salePrices = salePrices
+            draft.shippingCosts = shippingCosts
+        }
     }
 
     private var buybackSearchTerm: String {
@@ -2454,6 +3271,185 @@ struct CompareView: View {
 
         return "買取店"
     }
+
+    private var stableSearchCandidates: [String] {
+        var values: [String] = []
+
+        func add(_ raw: String) {
+            let value =
+                raw.trimmingCharacters(
+                    in: .whitespacesAndNewlines
+                )
+
+            guard !value.isEmpty,
+                  !values.contains(value) else {
+                return
+            }
+
+            values.append(value)
+        }
+
+        // Most stable key: brand + model number.
+        if !modelNumber
+            .trimmingCharacters(
+                in: .whitespacesAndNewlines
+            )
+            .isEmpty {
+
+            let brandModel =
+                [
+                    brand,
+                    modelNumber
+                ]
+                .map {
+                    $0.trimmingCharacters(
+                        in: .whitespacesAndNewlines
+                    )
+                }
+                .filter { !$0.isEmpty }
+                .joined(separator: " ")
+
+            add(brandModel)
+            add(modelNumber)
+        }
+
+        // Keep the recognized display/product name as a fallback.
+        add(productName)
+
+        // Last fallback: remove common condition/carrier words that can
+        // make marketplace searches unnecessarily narrow.
+        var simplified = productName
+
+        let removableWords = [
+            "新品未使用",
+            "新品",
+            "未使用",
+            "中古",
+            "美品",
+            "ジャンク",
+            "SIMフリー",
+            "SIMロック解除済み",
+            "docomo",
+            "au",
+            "SoftBank",
+            "softbank",
+            "楽天モバイル",
+            "ワイモバイル",
+            "Y!mobile",
+            "UQ",
+            "本体のみ",
+            "送料無料"
+        ]
+
+        for word in removableWords {
+            simplified =
+                simplified.replacingOccurrences(
+                    of: word,
+                    with: "",
+                    options: [.caseInsensitive]
+                )
+        }
+
+        simplified =
+            simplified
+                .split(
+                    whereSeparator: {
+                        $0.isWhitespace
+                    }
+                )
+                .joined(separator: " ")
+
+        add(simplified)
+
+        return Array(values.prefix(4))
+    }
+
+    @MainActor
+    private func loadMercariPrice() async {
+        let queries = stableSearchCandidates
+
+        guard !queries.isEmpty else {
+            return
+        }
+
+        isLoadingMercari = true
+        mercariError = ""
+
+        let outcome = await MarketPriceSearch.search(
+            source: "mercari",
+            queries: queries
+        ) { query in
+            await MercariPriceAPI.fetch(productName: query)
+        }
+
+        mercariPrice = outcome.response
+        mercariError =
+            outcome.response?.ok == true
+            ? ""
+            : (outcome.errorMessage
+                ?? "メルカリの現在出品価格を取得できませんでした。")
+        isLoadingMercari = false
+    }
+
+    @MainActor
+    private func loadYahooPrice() async {
+        let candidates = stableSearchCandidates
+        let code = barcode.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        guard !candidates.isEmpty || !code.isEmpty else {
+            return
+        }
+
+        isLoadingYahoo = true
+        yahooError = ""
+
+        // Yahoo can use JAN/EAN, so keep it on every query.
+        let queries = candidates.isEmpty ? [productName] : candidates
+
+        let outcome = await MarketPriceSearch.search(
+            source: "yahoo",
+            queries: queries
+        ) { query in
+            await YahooPriceAPI.fetch(productName: query, barcode: code)
+        }
+
+        yahooPrice = outcome.response
+        yahooError =
+            outcome.response?.ok == true
+            ? ""
+            : (outcome.errorMessage
+                ?? "Yahoo!中古価格を取得できませんでした。")
+        isLoadingYahoo = false
+    }
+
+    @MainActor
+    private func loadRakumaPrice() async {
+        // Rakuma is the heaviest source, so keep the same 3-query limit as before.
+        let queries = Array(stableSearchCandidates.prefix(3))
+
+        guard !queries.isEmpty else {
+            return
+        }
+
+        isLoadingRakuma = true
+        rakumaError = ""
+
+        let outcome = await MarketPriceSearch.search(
+            source: "rakuma",
+            queries: queries
+        ) { query in
+            await RakumaPriceAPI.fetch(productName: query)
+        }
+
+        rakumaPrice = outcome.response
+        rakumaError =
+            outcome.response?.ok == true
+            ? ""
+            : (outcome.errorMessage
+                ?? "楽天ラクマの現在出品価格を取得できませんでした。")
+        isLoadingRakuma = false
+    }
+
 }
 
 struct NearbyBuybackStore: Identifiable {
@@ -3729,6 +4725,547 @@ struct SellSiteButton: View {
                 )
             }
             .buttonStyle(.plain)
+        }
+    }
+}
+
+enum PriceBandSelection {
+    case low
+    case median
+    case high
+}
+
+struct UsedPriceCard: View {
+    let title: String
+    let countLabel: String
+    let emptyMessage: String
+    let data: YahooPriceResponse?
+    let isLoading: Bool
+    let errorText: String
+    let onRetry: () -> Void
+
+    @State private var selectedBand:
+        PriceBandSelection = .median
+
+    private var green: Color {
+        if title.contains("メルカリ") { return Color(red: 255 / 255, green: 214 / 255, blue: 67 / 255) }
+        if title.contains("Yahoo") { return Color(red: 226 / 255, green: 237 / 255, blue: 249 / 255) }
+        return Color(red: 129 / 255, green: 223 / 255, blue: 209 / 255)
+    }
+
+    private var metalSurface: Color {
+        if title.contains("メルカリ") {
+            return Color(red: 60 / 255, green: 47 / 255, blue: 31 / 255)
+        }
+        if title.contains("Yahoo") {
+            return Color(red: 54 / 255, green: 62 / 255, blue: 72 / 255)
+        }
+        return Color(red: 26 / 255, green: 58 / 255, blue: 55 / 255)
+    }
+
+    private var selectedItems: [YahooPriceItem] {
+        guard let data,
+              !data.items.isEmpty else {
+            return []
+        }
+
+        switch selectedBand {
+        case .low:
+            return Array(
+                data.items
+                    .sorted { $0.price < $1.price }
+                    .prefix(5)
+            )
+
+        case .median:
+            return Array(
+                data.items
+                    .sorted {
+                        abs($0.price - data.medianPrice)
+                        < abs($1.price - data.medianPrice)
+                    }
+                    .prefix(5)
+            )
+            .sorted { $0.price < $1.price }
+
+        case .high:
+            return Array(
+                data.items
+                    .sorted { $0.price > $1.price }
+                    .prefix(5)
+            )
+        }
+    }
+
+    private var selectedBandTitle: String {
+        switch selectedBand {
+        case .low:
+            return "最安値付近の商品"
+        case .median:
+            return "中央値付近の商品"
+        case .high:
+            return "最高値付近の商品"
+        }
+    }
+
+    var body: some View {
+        VStack(
+            alignment: .leading,
+            spacing: 14
+        ) {
+            HStack {
+                Label(
+                    title,
+                    systemImage:
+                        "cart.fill"
+                )
+                .font(.headline)
+
+                Spacer()
+
+                if isLoading {
+                    ProgressView()
+                        .tint(.black)
+                }
+            }
+            .padding(10)
+            .foregroundStyle(.black)
+            .background(
+                LinearGradient(colors: [Color.white.opacity(0.92), green, green.opacity(0.72), green],
+                               startPoint: .topLeading, endPoint: .bottomTrailing),
+                in: RoundedRectangle(cornerRadius: 10)
+            )
+
+            if isLoading {
+                Text(
+                    "中古価格を取得しています…"
+                )
+                .font(.subheadline)
+                .foregroundStyle(.secondary)
+
+            } else if let data, data.ok {
+                if data.count > 0 {
+                    HStack(spacing: 10) {
+                        Button {
+                            selectedBand = .low
+                        } label: {
+                            PriceStat(
+                                title: "最安値",
+                                value: data.minPrice,
+                                isSelected:
+                                    selectedBand == .low,
+                                accent: green
+                            )
+                        }
+                        .buttonStyle(.plain)
+
+                        Button {
+                            selectedBand = .median
+                        } label: {
+                            PriceStat(
+                                title: "中央値",
+                                value: data.medianPrice,
+                                isSelected:
+                                    selectedBand == .median,
+                                accent: green
+                            )
+                        }
+                        .buttonStyle(.plain)
+
+                        Button {
+                            selectedBand = .high
+                        } label: {
+                            PriceStat(
+                                title: "最高値",
+                                value: data.maxPrice,
+                                isSelected:
+                                    selectedBand == .high,
+                                accent: green
+                            )
+                        }
+                        .buttonStyle(.plain)
+                    }
+
+                    Text(
+                        "\(countLabel) \(data.count)件を取得"
+                    )
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+
+                    Text(
+                        "価格をタップすると、その価格帯の商品を表示します"
+                    )
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+
+                    if !selectedItems.isEmpty {
+                        Divider()
+
+                        Text(selectedBandTitle)
+                            .font(.subheadline.bold())
+
+                        ForEach(
+                            selectedItems
+                        ) { item in
+                            if let url =
+                                URL(
+                                    string:
+                                        item.url
+                                ) {
+                                Link(
+                                    destination: url
+                                ) {
+                                    HStack(
+                                        alignment: .top,
+                                        spacing: 10
+                                    ) {
+                                        VStack(
+                                            alignment: .leading,
+                                            spacing: 4
+                                        ) {
+                                            Text(item.name)
+                                                .font(
+                                                    .subheadline
+                                                )
+                                                .lineLimit(2)
+
+                                            if let seller =
+                                                item.seller,
+                                               !seller.isEmpty {
+                                                Text(seller)
+                                                    .font(
+                                                        .caption2
+                                                    )
+                                                    .foregroundStyle(
+                                                        .secondary
+                                                    )
+                                            }
+                                        }
+
+                                        Spacer()
+
+                                        Text(
+                                            "\(item.price.formatted())円"
+                                        )
+                                        .font(
+                                            .headline
+                                        )
+                                        .foregroundStyle(
+                                            green
+                                        )
+                                    }
+                                    .padding(10)
+                                    .background(
+                                        Color.white
+                                            .opacity(
+                                                0.05
+                                            )
+                                    )
+                                    .clipShape(
+                                        RoundedRectangle(
+                                            cornerRadius:
+                                                10
+                                        )
+                                    )
+                                }
+                                .buttonStyle(.plain)
+                            }
+                        }
+                    }
+
+                } else {
+                    Text(
+                        emptyMessage
+                    )
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+
+                    Button(
+                        action: onRetry
+                    ) {
+                        Label(
+                            "もう一度検索",
+                            systemImage:
+                                "arrow.clockwise"
+                        )
+                    }
+                    .buttonStyle(.plain)
+                    .foregroundStyle(green)
+                }
+
+            } else {
+                Text(
+                    errorText.isEmpty
+                    ? "中古価格を取得できませんでした。"
+                    : errorText
+                )
+                .font(.subheadline)
+                .foregroundStyle(.secondary)
+
+                Button(
+                    action: onRetry
+                ) {
+                    Label(
+                        "もう一度検索",
+                        systemImage:
+                            "arrow.clockwise"
+                    )
+                }
+                .buttonStyle(.plain)
+                .foregroundStyle(green)
+            }
+        }
+        .padding(16)
+        .background(
+            LinearGradient(
+                colors: [
+                    metalSurface,
+                    Color(red: 26 / 255, green: 28 / 255, blue: 32 / 255),
+                    metalSurface.opacity(0.8)
+                ],
+                startPoint: .topLeading,
+                endPoint: .bottomTrailing
+            )
+        )
+        .overlay(
+            RoundedRectangle(
+                cornerRadius: 18
+            )
+            .stroke(
+                green.opacity(0.55),
+                lineWidth: 1
+            )
+        )
+        .clipShape(
+            RoundedRectangle(cornerRadius: 18)
+        )
+        .overlay(alignment: .top) {
+            Capsule().fill(green).frame(width: 90, height: 3).padding(.top, 2)
+        }
+    }
+}
+
+struct PriceStat: View {
+    let title: String
+    let value: Int
+    let isSelected: Bool
+    let accent: Color
+
+    private var green: Color { accent }
+
+    var body: some View {
+        VStack(
+            alignment: .leading,
+            spacing: 4
+        ) {
+            Text(title)
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+
+            Text(
+                "\(value.formatted())円"
+            )
+            .font(.subheadline.bold())
+            .foregroundStyle(green)
+        }
+        .frame(
+            maxWidth: .infinity,
+            alignment: .leading
+        )
+        .padding(10)
+        .background(
+            isSelected
+            ? green.opacity(0.12)
+            : Color.white.opacity(0.05)
+        )
+        .overlay(
+            RoundedRectangle(
+                cornerRadius: 10
+            )
+            .stroke(
+                isSelected
+                ? green.opacity(0.65)
+                : Color.clear,
+                lineWidth: 1
+            )
+        )
+        .clipShape(
+            RoundedRectangle(
+                cornerRadius: 10
+            )
+        )
+    }
+}
+
+enum RakumaPriceAPI {
+    private static let endpoint =
+        "https://pasha-satei-vision-api-500716860725.asia-northeast1.run.app"
+
+    static func fetch(
+        productName: String
+    ) async -> YahooPriceResponse? {
+        guard let url = URL(string: endpoint) else {
+            return nil
+        }
+
+        let body: [String: Any] = [
+            "action": "rakumaUsedPrice",
+            "productName": productName
+        ]
+
+        guard let jsonData = try? JSONSerialization.data(
+            withJSONObject: body
+        ) else {
+            return nil
+        }
+
+        var request = URLRequest(url: url)
+        request.httpMethod = "POST"
+        request.setValue(
+            "application/json",
+            forHTTPHeaderField: "Content-Type"
+        )
+        request.httpBody = jsonData
+        request.timeoutInterval = 35
+
+        do {
+            let (data, response) = try await URLSession.shared.data(
+                for: request
+            )
+
+            guard let http = response as? HTTPURLResponse,
+                  200...299 ~= http.statusCode else {
+                return nil
+            }
+
+            return try JSONDecoder().decode(
+                YahooPriceResponse.self,
+                from: data
+            )
+        } catch {
+            return nil
+        }
+    }
+}
+
+enum MercariPriceAPI {
+    private static let endpoint =
+        "https://pasha-satei-vision-api-500716860725.asia-northeast1.run.app"
+
+    static func fetch(
+        productName: String
+    ) async -> YahooPriceResponse? {
+        guard let url = URL(string: endpoint) else {
+            return nil
+        }
+
+        let body: [String: Any] = [
+            "action": "mercariUsedPrice",
+            "productName": productName
+        ]
+
+        guard let jsonData = try? JSONSerialization.data(
+            withJSONObject: body
+        ) else {
+            return nil
+        }
+
+        var request = URLRequest(url: url)
+        request.httpMethod = "POST"
+        request.setValue(
+            "application/json",
+            forHTTPHeaderField: "Content-Type"
+        )
+        request.httpBody = jsonData
+        request.timeoutInterval = 20
+
+        do {
+            let (data, response) = try await URLSession.shared.data(
+                for: request
+            )
+
+            guard let http = response as? HTTPURLResponse,
+                  200...299 ~= http.statusCode else {
+                return nil
+            }
+
+            return try JSONDecoder().decode(
+                YahooPriceResponse.self,
+                from: data
+            )
+        } catch {
+            return nil
+        }
+    }
+}
+
+enum YahooPriceAPI {
+    private static let endpoint =
+        "https://pasha-satei-vision-api-500716860725.asia-northeast1.run.app"
+
+    static func fetch(
+        productName: String,
+        barcode: String
+    ) async -> YahooPriceResponse? {
+
+        guard let url =
+                URL(string: endpoint)
+        else {
+            return nil
+        }
+
+        let body: [String: Any] = [
+            "action": "yahooUsedPrice",
+            "productName": productName,
+            "barcode": barcode
+        ]
+
+        guard let jsonData =
+                try? JSONSerialization
+                    .data(
+                        withJSONObject: body
+                    )
+        else {
+            return nil
+        }
+
+        var request =
+            URLRequest(url: url)
+
+        request.httpMethod = "POST"
+        request.setValue(
+            "application/json",
+            forHTTPHeaderField:
+                "Content-Type"
+        )
+        request.httpBody = jsonData
+        request.timeoutInterval = 20
+
+        do {
+            let (data, response) =
+                try await URLSession
+                    .shared
+                    .data(
+                        for: request
+                    )
+
+            guard let http =
+                    response
+                    as? HTTPURLResponse,
+                  200...299 ~=
+                    http.statusCode
+            else {
+                return nil
+            }
+
+            return try JSONDecoder()
+                .decode(
+                    YahooPriceResponse.self,
+                    from: data
+                )
+
+        } catch {
+            return nil
         }
     }
 }
