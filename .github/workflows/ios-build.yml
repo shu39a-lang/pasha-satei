@@ -36,7 +36,7 @@ jobs:
             N=$(echo "$NAME" | tr ' ' '_')
             xcrun simctl launch "$U" com.shu39a.pashasatei; sleep 12
             xcrun simctl io "$U" screenshot "shots/${N}_home.png"
-            for M in ask quick price custom paywall; do
+            for M in ask picture quick price custom paywall; do
               xcrun simctl terminate "$U" com.shu39a.pashasatei || true
               xcrun simctl launch "$U" com.shu39a.pashasatei -demo $M; sleep 6
               xcrun simctl io "$U" screenshot "shots/${N}_$M.png"

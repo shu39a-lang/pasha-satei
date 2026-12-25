@@ -36,9 +36,9 @@ struct AskAICard: View {
                 .font(.title3.bold())
                 .foregroundStyle(.white)
 
-            step("1", image == nil ? "質問をAIアプリに送る" : "写真をAIアプリに送る")
+            step("1", image == nil ? "質問をAIアプリに送る" : "写真と質問をAIアプリに送る")
             Button(action: send) {
-                Label(image == nil ? "質問をAIに送る" : "写真をAIに送る", systemImage: "square.and.arrow.up")
+                Label(image == nil ? "質問をAIに送る" : "写真と質問をAIに送る", systemImage: "square.and.arrow.up")
                     .font(.headline)
                     .frame(maxWidth: .infinity, minHeight: 54)
                     .foregroundStyle(.black)
@@ -49,12 +49,12 @@ struct AskAICard: View {
             .opacity(canAsk ? 1 : 0.5)
             Text(image == nil
                  ? "ChatGPTやGeminiなどを選んで、送ってください。"
-                 : "ChatGPTやGeminiなどを選びます。質問文はコピーしてあるので、文字を入れる場所を長押しして「ペースト」を押し、送ってください。")
+                 : "写真の下に質問文を付けた画像を送ります。ChatGPTやGeminiなどを選んで、そのまま送信してください。")
                 .font(.caption)
                 .foregroundStyle(.white.opacity(0.8))
                 .fixedSize(horizontal: false, vertical: true)
 
-            step("2", "答えを全部コピーして、ここに戻る")
+            step("2", "AIの答えをコピーして、ここに戻る")
             HStack(spacing: 12) {
                 Text("コピーしたら、右のボタンを押す")
                     .font(.subheadline.bold())
@@ -79,15 +79,15 @@ struct AskAICard: View {
 
             DisclosureGroup("うまく送れないとき") {
                 VStack(alignment: .leading, spacing: 10) {
-                    Text("AIアプリを自分で開き、写真と質問文を1つずつコピーして貼り付けてください。")
+                    Text("AIアプリを自分で開き、「写真と質問をコピー」したものを貼り付けて送ってください。AIが質問に答えないときは、「質問文をコピー」して、文字でも送ってください。")
                         .font(.caption)
                         .foregroundStyle(.white.opacity(0.8))
                         .fixedSize(horizontal: false, vertical: true)
                     HStack(spacing: 8) {
                         if let image {
-                            small("写真をコピー") {
-                                UIPasteboard.general.image = Self.prepared(image)
-                                show("写真をコピーしました。")
+                            small("写真と質問をコピー") {
+                                UIPasteboard.general.image = Self.picture(image, question: question)
+                                show("写真と質問をコピーしました。")
                             }
                         }
                         small("質問文をコピー") {
@@ -142,9 +142,8 @@ struct AskAICard: View {
     }
 
     private func send() {
-        UIPasteboard.general.string = question
-        show(image == nil ? "質問文をコピーしました。" : "質問文をコピーしました。AIアプリで貼り付けてください。")
-        shareItems = ShareItems(items: [image.map { Self.prepared($0) as Any } ?? question])
+        message = ""
+        shareItems = ShareItems(items: [image.map { Self.picture($0, question: question) as Any } ?? question])
     }
 
     private func receive(_ text: String) {
@@ -154,7 +153,7 @@ struct AskAICard: View {
                  : "商品名を読み取りました。値段は答えに入っていませんでした。")
             onAnswer(answer)
         } else if AIQuestion.isQuestion(text) {
-            show("貼り付けたのは質問文でした。AIの答えをコピーしてから、もう一度押してください。", error: true)
+            show("貼り付けたのは質問文でした。AIアプリで答えが出たら、その答えをコピーしてから、もう一度押してください。", error: true)
         } else {
             let head = text.trimmingCharacters(in: .whitespacesAndNewlines)
                 .replacingOccurrences(of: "\n", with: " ").prefix(80)
@@ -162,16 +161,32 @@ struct AskAICard: View {
         }
     }
 
-    /// 送りやすい大きさにする。描き直すので、撮った場所などの記録も消える
-    private static func prepared(_ image: UIImage) -> UIImage {
-        let longest = max(image.size.width, image.size.height)
-        let ratio = longest > 1600 ? 1600 / longest : 1
-        let size = CGSize(width: max(1, floor(image.size.width * ratio)), height: max(1, floor(image.size.height * ratio)))
+    /// 写真の下に質問文を書いた1枚の画像を作る。AIアプリに1回で両方を送るため。
+    /// 描き直すので、撮った場所などの記録は入らない
+    static func picture(_ image: UIImage, question: String) -> UIImage {
+        let width: CGFloat = 1200
+        let margin: CGFloat = 40
+        let ratio = min(width / max(image.size.width, 1), 1200 / max(image.size.height, 1))
+        let photo = CGSize(width: floor(image.size.width * ratio), height: floor(image.size.height * ratio))
+        let text = NSAttributedString(string: question, attributes: [
+            .font: UIFont.systemFont(ofSize: 32, weight: .medium), .foregroundColor: UIColor.black
+        ])
+        let textSize = text.boundingRect(
+            with: CGSize(width: width - margin * 2, height: .greatestFiniteMagnitude),
+            options: [.usesLineFragmentOrigin, .usesFontLeading], context: nil
+        )
+        let size = CGSize(width: width, height: photo.height + ceil(textSize.height) + margin * 2)
         let format = UIGraphicsImageRendererFormat()
         format.scale = 1
         format.opaque = true
-        return UIGraphicsImageRenderer(size: size, format: format).image { _ in
-            image.draw(in: CGRect(origin: .zero, size: size))
+        return UIGraphicsImageRenderer(size: size, format: format).image { context in
+            UIColor.white.setFill()
+            context.fill(CGRect(origin: .zero, size: size))
+            image.draw(in: CGRect(origin: CGPoint(x: (width - photo.width) / 2, y: 0), size: photo))
+            text.draw(
+                with: CGRect(x: margin, y: photo.height + margin, width: width - margin * 2, height: ceil(textSize.height)),
+                options: [.usesLineFragmentOrigin, .usesFontLeading], context: nil
+            )
         }
     }
 }

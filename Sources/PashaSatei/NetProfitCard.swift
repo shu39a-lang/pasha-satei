@@ -321,6 +321,11 @@ struct NetProfitDemoView: View {
                 VStack(spacing: 18) {
                     if mode == "ask" {
                         AskAICard(image: ResaleItemsHero.heroImage, productName: "", barcode: "", ocrText: "", hasAnswer: false) { _ in }
+                    } else if mode == "picture" {
+                        Image(uiImage: AskAICard.picture(
+                            ResaleItemsHero.heroImage,
+                            question: AIQuestion.text(hasPhoto: true, name: "", barcode: "", ocrText: "Model A1387")
+                        )).resizable().scaledToFit()
                     } else if mode == "price" {
                         AIPriceCard(prices: sample, query: "iPhone 4S")
                     } else {
