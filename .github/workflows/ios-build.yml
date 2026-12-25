@@ -1,0 +1,43 @@
+name: iOS build check
+on:
+  push:
+    branches: ["feature/**", "fix/**"]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: macos-15
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - run: brew install xcodegen
+      - run: xcodegen generate
+      - name: Build for simulator
+        run: |
+          set -o pipefail
+          xcodebuild -project PashaSatei.xcodeproj -scheme PashaSatei -configuration Debug \
+            -destination 'generic/platform=iOS Simulator' -derivedDataPath dd CODE_SIGNING_ALLOWED=NO build \
+            | tee build.log | grep -E "error:|warning: unre|BUILD" || { grep "error:" build.log; exit 1; }
+          grep -q "BUILD SUCCEEDED" build.log
+      - name: Screenshots
+        run: |
+          mkdir shots
+          APP=dd/Build/Products/Debug-iphonesimulator/PashaSatei.app
+          for NAME in "iPhone 16" "iPhone 16e"; do
+            U=$(xcrun simctl list devices available | grep "$NAME (" | head -1 | grep -oE '[0-9A-F-]{36}')
+            [ -z "$U" ] && continue
+            xcrun simctl boot "$U"; xcrun simctl bootstatus "$U" -b
+            xcrun simctl install "$U" "$APP"
+            N=$(echo "$NAME" | tr ' ' '_')
+            xcrun simctl launch "$U" com.shu39a.pashasatei; sleep 12
+            xcrun simctl io "$U" screenshot "shots/${N}_home.png"
+            for M in quick custom; do
+              xcrun simctl terminate "$U" com.shu39a.pashasatei || true
+              xcrun simctl launch "$U" com.shu39a.pashasatei -demo $M; sleep 6
+              xcrun simctl io "$U" screenshot "shots/${N}_$M.png"
+            done
+            xcrun simctl shutdown "$U"
+          done
+      - uses: actions/upload-artifact@v4
+        with: { name: shots, path: shots }

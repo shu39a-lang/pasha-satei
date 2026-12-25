@@ -21,31 +21,6 @@ enum AppRoute: Hashable {
     )
 }
 
-struct Marketplace: Identifiable {
-    let id = UUID()
-    let name: String
-    let feeRate: Double
-    let searchBaseURL: String
-}
-
-private let marketplaces = [
-    Marketplace(
-        name: "メルカリ",
-        feeRate: 0.10,
-        searchBaseURL: "https://jp.mercari.com/search?keyword="
-    ),
-    Marketplace(
-        name: "Yahoo!オークション",
-        feeRate: 0.10,
-        searchBaseURL: "https://auctions.yahoo.co.jp/search/search?p="
-    ),
-    Marketplace(
-        name: "楽天ラクマ",
-        feeRate: 0.10,
-        searchBaseURL: "https://fril.jp/s?query="
-    )
-]
-
 struct GeminiProductResponse: Codable {
     let ok: Bool
     let displayName: String?
@@ -235,45 +210,6 @@ struct PremiumAppBackground: View {
             )
         }
         .ignoresSafeArea()
-    }
-}
-
-struct PremiumFeatureItem: View {
-    let icon: String
-    let title: String
-    let subtitle: String
-
-    private let green = Color(
-        red: 129 / 255,
-        green: 223 / 255,
-        blue: 209 / 255
-    )
-
-    var body: some View {
-        VStack(spacing: 5) {
-            ZStack {
-                Circle()
-                    .fill(green.opacity(0.12))
-                    .frame(width: 46, height: 46)
-
-                Image(systemName: icon)
-                    .font(.system(size: 20, weight: .bold))
-                    .foregroundStyle(green)
-            }
-
-            Text(title)
-                .font(.caption.bold())
-                .foregroundStyle(.white)
-                .multilineTextAlignment(.center)
-                .lineLimit(2)
-
-            Text(subtitle)
-                .font(.system(size: 9.5))
-                .foregroundStyle(.secondary)
-                .multilineTextAlignment(.center)
-                .lineLimit(2)
-        }
-        .frame(maxWidth: .infinity)
     }
 }
 
@@ -674,9 +610,6 @@ struct HomeScreenContent: View {
                     showUsageGuide = true
                 }
 
-                HomeFeatureRow(compact: compact)
-                    .padding(.top, 3)
-
                 Link(destination: URL(string: "https://github.com/shu39a-lang/pasha-satei/blob/main/PRIVACY.md")!) {
                     Text("プライバシーポリシー")
                         .font(.footnote)
@@ -688,7 +621,7 @@ struct HomeScreenContent: View {
             .frame(maxWidth: .infinity)
             .padding(.horizontal, 16)
             .padding(.top, 7)
-            .padding(.bottom, 25)
+            .padding(.bottom, 8)
         }
         .scrollIndicators(.hidden)
     }
@@ -1478,27 +1411,21 @@ struct HomeHeroSection: View {
                 Text("写真から、売れる相場へ。")
                     .font(.system(size: compact ? 21 : 25, weight: .bold))
                     .foregroundStyle(.white)
-                Text("写真1枚で商品を判定し、3サイトの販売中価格を比較")
+                Text("写真1枚で、どこで売ると一番得かが分かります")
                     .font(.system(size: compact ? 11 : 12))
                     .foregroundStyle(.white.opacity(0.76))
             }
 
-            Image(uiImage: ResaleItemsHero.heroImage)
-                .resizable()
-                .scaledToFit()
+            Color.black
                 .frame(maxWidth: .infinity)
-                .frame(height: compact ? 160 : 180)
-                .background(Color.black)
-                .overlay(alignment: .bottomLeading) {
-                    Text("撮影する商品を選ぶ")
-                        .font(.caption.bold())
-                        .foregroundStyle(.white)
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 6)
-                        .background(.black.opacity(0.75))
-                        .padding(10)
+                .frame(height: compact ? 165 : 180)
+                .overlay {
+                    Image(uiImage: ResaleItemsHero.heroImage)
+                        .resizable()
+                        .scaledToFill()
                 }
                 .clipShape(RoundedRectangle(cornerRadius: 13))
+                .accessibilityHidden(true)
         }
     }
 }
@@ -1596,41 +1523,6 @@ struct HomeGuideButton: View {
         }
         .buttonStyle(.plain)
         .foregroundStyle(.white)
-    }
-}
-
-struct HomeFeatureRow: View {
-    let compact: Bool
-
-    var body: some View {
-        HStack(spacing: 5) {
-            PremiumFeatureItem(
-                icon: "sparkles",
-                title: "AI商品判定",
-                subtitle:
-                    "写真から商品名・型番を特定"
-            )
-
-            PremiumFeatureItem(
-                icon: "chart.bar.fill",
-                title: "3サイト相場比較",
-                subtitle:
-                    "3サイトの価格を一括比較"
-            )
-
-            PremiumFeatureItem(
-                icon: "tag.fill",
-                title: "出品までスムーズ",
-                subtitle:
-                    "相場を見てすぐ出品"
-            )
-        }
-        .frame(
-            height:
-                compact
-                ? 78
-                : 88
-        )
     }
 }
 
@@ -2342,9 +2234,9 @@ struct UsageGuideView: View {
 
                         GuideSection(
                             number: "4",
-                            title: "販売中の価格を比較",
+                            title: "どこで売ると得かを比較",
                             text:
-                                "メルカリ、Yahoo!ショッピング、楽天ラクマの販売中の商品と価格を確認できます。最安値だけで決めず、中央値と商品の状態を見比べてください。候補が少ないときは商品名・型番を見直し、必要なら撮り直してください。表示した商品は各サイトのリンク先で詳細を確認できます。"
+                                "一番上のカードで、メルカリ・Yahoo!フリマ・楽天ラクマの手取り（売値から手数料と送料を引いた金額）を比べられます。「早く売る」「相場なみ」「自分で決める」と、送る大きさを選んでください。その下では、メルカリ、Yahoo!ショッピング、楽天ラクマの販売中の商品と価格を確認できます。最安値だけで決めず、中央値と商品の状態を見比べてください。候補が少ないときは商品名・型番を見直し、必要なら撮り直してください。表示した商品は各サイトのリンク先で詳細を確認できます。"
                         )
 
                         GuideSection(
@@ -3239,6 +3131,16 @@ struct CompareView: View {
                         }
                     }
 
+                    NetProfitCard(
+                        mercari: mercariPrice,
+                        rakuma: rakumaPrice,
+                        isLoading: isLoadingMercari || isLoadingRakuma
+                            || (mercariPrice == nil && mercariError.isEmpty
+                                && rakumaPrice == nil && rakumaError.isEmpty),
+                        salePrices: $salePrices,
+                        shippingCosts: $shippingCosts
+                    )
+
                     Text("販売中の相場を比べる")
                         .font(.headline)
                         .foregroundStyle(Color(red: 226 / 255, green: 237 / 255, blue: 249 / 255))
@@ -3264,7 +3166,7 @@ struct CompareView: View {
                     )
 
                     UsedPriceCard(
-                        title: "Yahoo!ショッピング 中古相場",
+                        title: "Yahoo!ショッピング お店の中古価格",
                         countLabel: "中古",
                         emptyMessage: "この商品はYahoo!ショッピングの中古検索で該当商品が見つかりませんでした。",
                         data: yahooPrice,
@@ -3312,11 +3214,7 @@ struct CompareView: View {
                             barcode: barcode,
                             brand: brand,
                             modelNumber: modelNumber,
-                            draftID: draftID,
-                            salePrices: $salePrices,
-                            shippingCosts: $shippingCosts,
-                            bestMarketName: bestMarketName,
-                            onSearch: { market in openMarket(market: market) }
+                            draftID: draftID
                         )
                     }
                     .padding(16)
@@ -3622,88 +3520,7 @@ struct CompareView: View {
         isLoadingRakuma = false
     }
 
-    private var bestMarketName: String? {
-        marketplaces
-            .map {
-                (
-                    $0.name,
-                    netAmount(for: $0)
-                )
-            }
-            .filter { $0.1 > 0 }
-            .max { $0.1 < $1.1 }?
-            .0
-    }
-
-    private func numericValue(
-        _ text: String
-    ) -> Double {
-        Double(
-            text.replacingOccurrences(
-                of: ",",
-                with: ""
-            )
-        ) ?? 0
-    }
-
-    private func netAmount(
-        for market: Marketplace
-    ) -> Double {
-        let price = numericValue(
-            salePrices[market.name] ?? ""
-        )
-
-        let shipping = numericValue(
-            shippingCosts[market.name] ?? ""
-        )
-
-        return max(
-            0,
-            price
-            - (price * market.feeRate)
-            - shipping
-        )
-    }
-
-    private func binding(
-        for key: String,
-        dictionary: Binding<[String: String]>
-    ) -> Binding<String> {
-        Binding(
-            get: {
-                dictionary.wrappedValue[key] ?? ""
-            },
-            set: {
-                dictionary.wrappedValue[key] = $0
-            }
-        )
-    }
-
-    private func openMarket(
-        market: Marketplace
-    ) {
-        let keyword =
-            productName.trimmingCharacters(
-                in: .whitespacesAndNewlines
-            )
-
-        guard !keyword.isEmpty else {
-            return
-        }
-
-        let encoded =
-            keyword.addingPercentEncoding(
-                withAllowedCharacters: .urlQueryAllowed
-            ) ?? ""
-
-        if let url = URL(
-            string: market.searchBaseURL + encoded
-        ) {
-            openURL(url)
-        }
-    }
 }
-
 
 struct NearbyBuybackStore: Identifiable {
     let id = UUID()
@@ -4507,10 +4324,6 @@ struct ListingPreparationCard: View {
     let brand: String
     let modelNumber: String
     let draftID: String
-    @Binding var salePrices: [String: String]
-    @Binding var shippingCosts: [String: String]
-    let bestMarketName: String?
-    let onSearch: (Marketplace) -> Void
 
     @State private var selectedPhotos: [PhotosPickerItem] = []
     @State private var extraPhotos: [UIImage] = []
@@ -5349,212 +5162,6 @@ struct PriceStat: View {
         .clipShape(
             RoundedRectangle(
                 cornerRadius: 10
-            )
-        )
-    }
-}
-
-struct MarketplaceCard: View {
-    let market: Marketplace
-
-    @Binding var salePrice: String
-    @Binding var shippingCost: String
-
-    let isBest: Bool
-    let onSearch: () -> Void
-
-    private let green = Color(
-        red: 129 / 255,
-        green: 223 / 255,
-        blue: 209 / 255
-    )
-
-    private var salePriceValue: Double {
-        Double(
-            salePrice
-                .replacingOccurrences(
-                    of: ",",
-                    with: ""
-                )
-        ) ?? 0
-    }
-
-    private var shippingValue: Double {
-        Double(
-            shippingCost
-                .replacingOccurrences(
-                    of: ",",
-                    with: ""
-                )
-        ) ?? 0
-    }
-
-    private var fee: Double {
-        salePriceValue
-        * market.feeRate
-    }
-
-    private var netAmount: Double {
-        max(
-            0,
-            salePriceValue
-            - fee
-            - shippingValue
-        )
-    }
-
-    var body: some View {
-        VStack(
-            alignment: .leading,
-            spacing: 12
-        ) {
-            HStack {
-                Text(market.name)
-                    .font(.title3.bold())
-
-                Spacer()
-
-                if isBest {
-                    Text("現在の最高手取り")
-                        .font(.caption2.bold())
-                        .foregroundStyle(.black)
-                        .padding(
-                            .horizontal,
-                            9
-                        )
-                        .padding(
-                            .vertical,
-                            5
-                        )
-                        .background(green)
-                        .clipShape(Capsule())
-                } else {
-                    Text(
-                        "手数料 約\(Int(market.feeRate * 100))%"
-                    )
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                }
-            }
-
-            Button(
-                action: onSearch
-            ) {
-                HStack {
-                    Label(
-                        "\(market.name)で相場を見る",
-                        systemImage:
-                            "arrow.up.right.square"
-                    )
-                    .font(.headline)
-
-                    Spacer()
-
-                    Image(
-                        systemName:
-                            "chevron.right"
-                    )
-                }
-                .foregroundStyle(green)
-                .padding(12)
-                .background(
-                    green.opacity(0.10)
-                )
-                .clipShape(
-                    RoundedRectangle(
-                        cornerRadius: 12
-                    )
-                )
-            }
-            .buttonStyle(.plain)
-
-            Divider()
-
-            HStack {
-                Text("想定販売価格")
-
-                Spacer()
-
-                TextField(
-                    "0",
-                    text: $salePrice
-                )
-                .keyboardType(.numberPad)
-                .multilineTextAlignment(
-                    .trailing
-                )
-                .frame(width: 100)
-
-                Text("円")
-            }
-
-            HStack {
-                Text("送料")
-
-                Spacer()
-
-                TextField(
-                    "0",
-                    text: $shippingCost
-                )
-                .keyboardType(.numberPad)
-                .multilineTextAlignment(
-                    .trailing
-                )
-                .frame(width: 100)
-
-                Text("円")
-            }
-
-            HStack {
-                Text("販売手数料")
-                Spacer()
-                Text(
-                    "\(Int(fee.rounded()))円"
-                )
-            }
-
-            Divider()
-
-            HStack {
-                Text("予想手取り")
-                Spacer()
-                Text(
-                    "\(Int(netAmount.rounded()))円"
-                )
-                .font(.title2.bold())
-                .foregroundStyle(green)
-            }
-        }
-        .padding(16)
-        .background(
-            LinearGradient(
-                colors: [
-                    Color.white.opacity(0.065),
-                    Color(
-                        red: 4 / 255,
-                        green: 25 / 255,
-                        blue: 18 / 255
-                    ).opacity(0.85)
-                ],
-                startPoint: .topLeading,
-                endPoint: .bottomTrailing
-            )
-        )
-        .overlay(
-            RoundedRectangle(
-                cornerRadius: 18
-            )
-            .stroke(
-                isBest
-                ? green.opacity(0.65)
-                : Color.clear,
-                lineWidth: 1
-            )
-        )
-        .clipShape(
-            RoundedRectangle(
-                cornerRadius: 18
             )
         )
     }
